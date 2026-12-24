@@ -51,10 +51,16 @@ inference/
 
 helper.txt
 
+test-set/
+
 test-set-*/
 
-val-set-*/
+val-set/
 
 exp_augmentasi.py
 
 downloader.py
+
+.Trash-0
+
+merge

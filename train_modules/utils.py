@@ -1,4 +1,5 @@
 import os
+import numpy as np
 import torch
 from .configs import CONFIG
 
@@ -10,12 +11,37 @@ def safe_atomic_save(obj, path):
 
 
 def sanitize_peft_hparams(config: dict) -> dict:
-    """Membersihkan parameter PEFT yang tidak relevan agar JSON log tetap rapi."""
+    """Membersihkan parameter PEFT/DWT yang tidak relevan agar JSON log tetap rapi."""
     clean_cfg = config.copy()
+    arch = str(clean_cfg.get("arch", "hybrid_dwt_glmamba_unet")).lower()
+    from_scratch = bool(clean_cfg.get("from_scratch", False)) or arch == "gl_mamba_unet"
     method = str(clean_cfg.get("peft_method", "full")).lower()
 
+    if from_scratch:
+        clean_cfg["from_scratch"] = True
+        clean_cfg["finetune_strategy"] = "full"
+        clean_cfg["peft_method"] = "none"
+        clean_cfg["pretrained_path"] = None
+        clean_cfg["encoder_lr_ratio"] = 1.0
+        clean_cfg.pop("lr_conv_ratio", None)
+        method = "none"
+
+    if arch == "gl_mamba_unet":
+        for key in [
+            "pretrained_path",
+            "embed_dim",
+            "depth",
+            "se_reduction",
+            "mb_gsf_reduction",
+            "latent_dim",
+            "proj_dim",
+            "encoder_lr_ratio",
+            "lr_conv_ratio",
+        ]:
+            clean_cfg.pop(key, None)
+
     if method in ["full", "none"]:
-        clean_cfg["peft_method"] = "full"
+        clean_cfg["peft_method"] = "none" if from_scratch else "full"
         # 🌟 Hapus seluruh parameter spesifik PEFT (termasuk target_modules)
         for key in [
             "lora_r",
@@ -80,6 +106,43 @@ def sanitize_all_hparams(config: dict) -> dict:
     clean_cfg = sanitize_loss_hparams(clean_cfg)
     clean_cfg = sanitize_class_weight_hparams(clean_cfg)
     return clean_cfg
+
+
+def extract_pixel_spacings(npz_path: str, split_config: str, fold_idx: int = 0) -> dict:
+    """Ekstrak array pixel_spacing (mm/px) per split (train/val/test) sesuai recalculate_metrics.py."""
+    from loaders.debugger import unpack_split_info
+
+    spacings_by_split = {"train": None, "val": None, "test": None}
+    if not npz_path or not os.path.exists(npz_path):
+        print(f"⚠️ File NPZ tidak ditemukan untuk ekstraksi pixel_spacing: {npz_path}")
+        return spacings_by_split
+
+    with np.load(npz_path, allow_pickle=True) as npz_data:
+        split_key = (
+            split_config
+            if split_config in npz_data
+            else ("splits" if "splits" in npz_data else split_config)
+        )
+        if split_key not in npz_data:
+            print(f"⚠️ Kunci split '{split_key}' tidak ditemukan di NPZ; HD95 fallback ke piksel.")
+            return spacings_by_split
+
+        split_info = unpack_split_info(npz_data[split_key], fold_idx=fold_idx)
+        if "pixel_spacing" in npz_data:
+            for part in ["train", "val", "test"]:
+                part_idx = split_info[part]  # type: ignore
+                if part_idx is not None and len(part_idx) > 0:
+                    spacings_by_split[part] = npz_data["pixel_spacing"][part_idx]
+            print(
+                "📏 [Pixel Spacing] Terdeteksi & dimuat (mm/px): "
+                f"train={len(spacings_by_split['train']) if spacings_by_split['train'] is not None else 0}, "
+                f"val={len(spacings_by_split['val']) if spacings_by_split['val'] is not None else 0}, "
+                f"test={len(spacings_by_split['test']) if spacings_by_split['test'] is not None else 0}"
+            )
+        else:
+            print("⚠️ Kunci 'pixel_spacing' tidak ditemukan di NPZ; HD95 fallback ke piksel.")
+
+    return spacings_by_split
 
 
 def run_mock_test(model, train_loader, device, gpu_transform=None):

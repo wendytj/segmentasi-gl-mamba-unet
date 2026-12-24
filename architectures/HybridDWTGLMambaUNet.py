@@ -11,61 +11,27 @@ import torch.nn.functional as F
 from architectures.DWTMamba import DWTMamba
 from architectures.GLMambaUNet import DownSample, GLMBlock, Stem, UpSample
 
-
 class HybridDWTGLMambaUNet(nn.Module):
-
-    def __init__(
-        self,
-        in_channels=1,
-        num_classes=3,
-        feature_dims=[32, 64, 128, 256],
-        dwt_embed_dim=256,
-        d_state=16,
-        d_conv=4,
-        expand=2,
-    ):
+    def __init__(self, in_channels=1, num_classes=3, feature_dims=[32, 64, 128, 256],
+        dwt_embed_dim=256, d_state=16, d_conv=4, expand=2):
         super().__init__()
 
-        # =========================================================================
-        # 1. ENCODER BRANCH A: DWT-MAMBA (PRETRAINED BACKBONE)
-        # =========================================================================
-        self.dwt_encoder = DWTMamba(
-            in_channels=in_channels,
-            num_classes=num_classes,
-            embed_dim=dwt_embed_dim,
-        )
+        self.dwt_encoder = DWTMamba(in_channels=in_channels, num_classes=num_classes, embed_dim=dwt_embed_dim)
 
-        del self.dwt_encoder.latent_encoder
-        del self.dwt_encoder.proj_fused
-        del self.dwt_encoder.proj_latent
-        del self.dwt_encoder.classifier
-        del self.dwt_encoder.gap
-        del self.dwt_encoder.drop
+        del self.dwt_encoder.latent_encoder, self.dwt_encoder.proj_fused, self.dwt_encoder.proj_latent
+        del self.dwt_encoder.classifier, self.dwt_encoder.gap, self.dwt_encoder.drop
 
-        # =========================================================================
-        # 2. ENCODER BRANCH B: GL-MAMBA SPATIAL ENCODER
-        # =========================================================================
         self.stem = Stem(in_channels, feature_dims[0])
 
-        self.enc1 = GLMBlock(
-            feature_dims[0], d_state=d_state, d_conv=d_conv, expand=expand
-        )
+        self.enc1 = GLMBlock(feature_dims[0], d_state=d_state, d_conv=d_conv, expand=expand)
         self.down1 = DownSample(feature_dims[0], feature_dims[1])
 
-        self.enc2 = GLMBlock(
-            feature_dims[1], d_state=d_state, d_conv=d_conv, expand=expand
-        )
+        self.enc2 = GLMBlock(feature_dims[1], d_state=d_state, d_conv=d_conv, expand=expand)
         self.down2 = DownSample(feature_dims[1], feature_dims[2])
 
-        self.enc3 = GLMBlock(
-            feature_dims[2], d_state=d_state, d_conv=d_conv, expand=expand
-        )
+        self.enc3 = GLMBlock(feature_dims[2], d_state=d_state, d_conv=d_conv, expand=expand)
         self.down3 = DownSample(feature_dims[2], feature_dims[3])
 
-        # =========================================================================
-        # 3. FUSION ADAPTERS (SKIP CONNECTIONS INTEGRATION)
-        # =========================================================================
-        # Penyesuaian channel dari gabungan DWT-Mamba + GL-Mamba
         self.fuse_sk1 = nn.Sequential(
             nn.Conv2d(feature_dims[0] + dwt_embed_dim, feature_dims[0], 1),
             nn.BatchNorm2d(feature_dims[0]),
@@ -73,7 +39,7 @@ class HybridDWTGLMambaUNet(nn.Module):
         )
         self.fuse_sk2 = nn.Sequential(
             nn.Conv2d(feature_dims[1] + dwt_embed_dim, feature_dims[1], 1),
-            nn.BatchNorm2d(feature_dims[1]),
+            nn.BatchNorm2d(feature_dims[1]),    
             nn.GELU(),
         )
         self.fuse_sk3 = nn.Sequential(
@@ -82,9 +48,6 @@ class HybridDWTGLMambaUNet(nn.Module):
             nn.GELU(),
         )
 
-        # =========================================================================
-        # 4. BOTTLENECK & DECODER PATH
-        # =========================================================================
         self.bottleneck = GLMBlock(
             feature_dims[3], d_state=d_state, d_conv=d_conv, expand=expand
         )
@@ -112,12 +75,12 @@ class HybridDWTGLMambaUNet(nn.Module):
 
         self.final_proj = nn.Conv2d(feature_dims[0], num_classes, kernel_size=1)
 
+
     def load_dwt_pretrained(self, pretrained_path):
         if pretrained_path and os.path.exists(pretrained_path):
-            print(f"✅ Memuat pretrained weights DWT-Mamba dari: {pretrained_path}")
+            print(f"Memuat pretrained weights DWT-Mamba dari: {pretrained_path}")
             checkpoint = torch.load(pretrained_path, map_location="cpu")
 
-            # Ambil state_dict dari checkpoint
             raw_state_dict = (
                 checkpoint["model_state"]
                 if isinstance(checkpoint, dict) and "model_state" in checkpoint
@@ -126,7 +89,6 @@ class HybridDWTGLMambaUNet(nn.Module):
             if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
                 raw_state_dict = checkpoint["state_dict"]
 
-            # 🌟 Buat dictionary baru dan skip total semua key yang mengandung 'classifier'
             clean_state_dict = {}
             unused_keys = ["classifier", "latent_encoder", "proj_fused", "proj_latent"]
             for k, v in raw_state_dict.items():
@@ -135,7 +97,6 @@ class HybridDWTGLMambaUNet(nn.Module):
                     continue
                 clean_state_dict[k_clean] = v
 
-            # Load state dict dengan strict=False
             missing_keys, unexpected_keys = self.dwt_encoder.load_state_dict(
                 clean_state_dict, strict=False
             )
@@ -143,12 +104,9 @@ class HybridDWTGLMambaUNet(nn.Module):
                 f"  - Berhasil memuat bobot backbone! Missing keys: {len(missing_keys)} Unexpected keys: {len(unexpected_keys)}"
             )
         else:
-            print(f"⚠️ Pretrained path tidak ditemukan: {pretrained_path}")
+            print(f"Pretrained path tidak ditemukan: {pretrained_path}")
 
     def forward(self, x):
-        B, C, H, W = x.shape
-
-        # 1. Ekstraksi Fitur Frekuensi via DWT-Mamba Branch
         subbands = self.dwt_encoder.dwt(x)
         branch_outputs = []
         for i in range(4):
@@ -158,49 +116,31 @@ class HybridDWTGLMambaUNet(nn.Module):
             branch_outputs.append(f)
 
         feat_5d = torch.stack(branch_outputs, dim=1)
-        dwt_fused_feat = self.dwt_encoder.mb_gsf(
-            feat_5d
-        )  # Feature map DWT (B, embed_dim, H_dwt, W_dwt)
+        dwt_fused_feat = self.dwt_encoder.mb_gsf(feat_5d)
 
-        # 2. Ekstraksi Fitur Spasial via GL-Mamba Branch
         x0 = self.stem(x)
-        e1 = self.enc1(x0)  # (B, 32, H, W)
-
+        e1 = self.enc1(x0)
         e2_in = self.down1(e1)
-        e2 = self.enc2(e2_in)  # (B, 64, H/2, W/2)
-
+        e2 = self.enc2(e2_in)
         e3_in = self.down2(e2)
-        e3 = self.enc3(e3_in)  # (B, 128, H/4, W/4)
+        e3 = self.enc3(e3_in)
 
-        # 3. Fusion Skip Connections (DWT Feat Resized + GL-Mamba Enc Feat)
-        dwt_sk1 = F.interpolate(
-            dwt_fused_feat, size=e1.shape[2:], mode="bilinear", align_corners=False
-        )
+        dwt_sk1 = F.interpolate(dwt_fused_feat, size=e1.shape[2:], mode="bilinear", align_corners=False)
         sk1 = self.fuse_sk1(torch.cat([e1, dwt_sk1], dim=1))
-
-        dwt_sk2 = F.interpolate(
-            dwt_fused_feat, size=e2.shape[2:], mode="bilinear", align_corners=False
-        )
+        dwt_sk2 = F.interpolate(dwt_fused_feat, size=e2.shape[2:], mode="bilinear", align_corners=False)
         sk2 = self.fuse_sk2(torch.cat([e2, dwt_sk2], dim=1))
-
-        dwt_sk3 = F.interpolate(
-            dwt_fused_feat, size=e3.shape[2:], mode="bilinear", align_corners=False
-        )
+        dwt_sk3 = F.interpolate(dwt_fused_feat, size=e3.shape[2:], mode="bilinear", align_corners=False)
         sk3 = self.fuse_sk3(torch.cat([e3, dwt_sk3], dim=1))
 
-        # 4. Bottleneck & Decoder
         b = self.bottleneck(self.down3(e3))
 
         d3 = self.up3(b)
         d3 = self.dec3(torch.cat([d3, sk3], dim=1))
-
         d2 = self.up2(d3)
         d2 = self.dec2(torch.cat([d2, sk2], dim=1))
-
         d1 = self.up1(d2)
         d1 = self.dec1(torch.cat([d1, sk1], dim=1))
 
-        # Output logits segmentasi 2D
         out_mask = self.final_proj(d1)
         return out_mask
 

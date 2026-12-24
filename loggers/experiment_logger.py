@@ -6,7 +6,7 @@ matplotlib.use("Agg")  # Aman untuk server headless
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, generate_binary_structure, label
 from train_modules.configs import CONFIG
 import seaborn as sns
 from sklearn.metrics import (
@@ -17,8 +17,186 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
     roc_auc_score,
+    cohen_kappa_score
 )
 
+CONNECTIVITY_8 = generate_binary_structure(2, 2)
+
+
+# ==============================================================================
+# HELPER LCCA, LOG-ODDS POOLING & HD95 FISIK (MM)
+# ==============================================================================
+def probs_to_logits(probs: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Transformasi invers sigmoid (probabilitas -> ruang log-odds)."""
+    p_clip = np.clip(np.asarray(probs, dtype=np.float64), eps, 1.0 - eps)
+    return np.log(p_clip / (1.0 - p_clip))
+
+def compute_nll(probs_3ch: np.ndarray, y_true: np.ndarray) -> float:
+    """Menghitung Negative Log-Likelihood (NLL) pada probabilitas 3-kelas."""
+    eps = 1e-12
+    probs_clipped = np.clip(probs_3ch, eps, 1.0)
+    return float(
+        -np.mean(np.log(probs_clipped[np.arange(len(y_true)), y_true.astype(int)]))
+    )
+
+def compute_ece(probs_3ch: np.ndarray, y_true: np.ndarray, n_bins: int = 10) -> float:
+    """Menghitung Expected Calibration Error (ECE) dengan 10 bin kepercayaan."""
+    confidences = np.max(probs_3ch, axis=1)
+    predictions = np.argmax(probs_3ch, axis=1)
+    accuracies = predictions == y_true
+
+    bin_boundaries = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        bin_lower = bin_boundaries[i]
+        bin_upper = bin_boundaries[i + 1]
+        in_bin = (confidences > bin_lower) & (confidences <= bin_upper)
+        prop_in_bin = np.mean(in_bin)
+        if prop_in_bin > 0:
+            acc_in_bin = np.mean(accuracies[in_bin])
+            conf_in_bin = np.mean(confidences[in_bin])
+            ece += np.abs(acc_in_bin - conf_in_bin) * prop_in_bin
+    return float(ece)
+
+def apply_temperature_scaling(slice_logits: np.ndarray, T: float) -> np.ndarray:
+    """Menerapkan Temperature-Scaled Softmax pada vektor logit slice."""
+    scaled_logits = slice_logits / max(float(T), 1e-4)
+    shifted = scaled_logits - np.max(scaled_logits, axis=1, keepdims=True)
+    exp_logits = np.exp(shifted)
+    return exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+
+def get_largest_island_area(binary_mask_2d, structure=CONNECTIVITY_8) -> int:
+    """Menghitung jumlah piksel pada pulau/komponen terhubung terbesar (LCCA)."""
+    if not binary_mask_2d.any():
+        return 0
+    labeled_mask, num_features = label(binary_mask_2d, structure=structure) # type: ignore
+    if num_features == 0:
+        return 0
+    counts = np.bincount(labeled_mask.ravel())[1:]
+    return int(np.max(counts)) if len(counts) > 0 else 0
+
+
+def filter_lcca_mask_2d(
+    binary_mask_2d, min_island_px: int, structure=CONNECTIVITY_8
+) -> np.ndarray:
+    """Menyaring komponen terhubung 8-tetangga yang luasnya < min_island_px."""
+    mask_u8 = binary_mask_2d.astype(np.uint8)
+    if not mask_u8.any() or min_island_px <= 1:
+        return mask_u8
+    labeled_mask, num_features = label(mask_u8, structure=structure) # type: ignore
+    if num_features == 0:
+        return np.zeros_like(mask_u8)
+    counts = np.bincount(labeled_mask.ravel())
+    valid_labels = np.where(counts[1:] >= min_island_px)[0] + 1
+    if len(valid_labels) == 0:
+        return np.zeros_like(mask_u8)
+    return np.isin(labeled_mask, valid_labels).astype(np.uint8)
+
+def _compute_channel_logit_margin(
+    prob_map_2d: np.ndarray,
+    valid_lesion_mask_2d: np.ndarray,
+    tau: float,
+    min_island_px: int,
+) -> float:
+    """Menghitung margin log-odds terpusat terhadap threshold tau."""
+    logit_map = probs_to_logits(prob_map_2d)
+    theta_tau = float(probs_to_logits(np.array(tau, dtype=np.float64)))
+
+    if valid_lesion_mask_2d.any():
+        z_channel = float(logit_map[valid_lesion_mask_2d].mean())
+    else:
+        k = max(int(min_island_px), 1)
+        sub_thresh_logits = logit_map[prob_map_2d <= tau]
+        if sub_thresh_logits.size >= k:
+            top_k = np.partition(sub_thresh_logits, -k)[-k:]
+            z_channel = float(top_k.mean())
+        elif sub_thresh_logits.size > 0:
+            z_channel = float(sub_thresh_logits.mean())
+        else:
+            z_channel = theta_tau
+
+    return z_channel - theta_tau
+
+
+def derive_slice_logits_and_gt(
+    y_true_masks,
+    y_pred_probs: np.ndarray,
+    y_pred_masks: np.ndarray = None, # type: ignore
+    y_true_labels=None,
+    tau_isch: float = 0.50,
+    tau_bld: float = 0.50,
+    min_island_px: int = 10,
+    gt_min_lesion_pixels: int = 10,
+):
+    if y_pred_probs.ndim == 4 and y_pred_probs.shape[1] == 2:
+        y_pred_probs = np.transpose(y_pred_probs, (0, 2, 3, 1))
+    if (
+        y_pred_masks is not None
+        and y_pred_masks.ndim == 4
+        and y_pred_masks.shape[1] == 2
+    ):
+        y_pred_masks = np.transpose(y_pred_masks, (0, 2, 3, 1))
+
+    total_slices = len(y_pred_probs)
+    slice_logits = np.zeros((total_slices, 3), dtype=np.float64)
+    for i in range(total_slices):
+        prob_isch = y_pred_probs[i, :, :, 0]
+        prob_bld = y_pred_probs[i, :, :, 1]
+
+        if y_pred_masks is not None:
+            m_isch = y_pred_masks[i, :, :, 0].astype(bool)
+            m_bld = y_pred_masks[i, :, :, 1].astype(bool)
+        else:
+            m_isch = prob_isch > tau_isch
+            m_bld = prob_bld > tau_bld
+
+        margin_isch = _compute_channel_logit_margin(
+            prob_isch, m_isch, tau=tau_isch, min_island_px=min_island_px
+        )
+        margin_bld = _compute_channel_logit_margin(
+            prob_bld, m_bld, tau=tau_bld, min_island_px=min_island_px
+        )
+
+        pos_evidence = max(margin_isch, 0.0) + max(margin_bld, 0.0)
+        if pos_evidence > 0.0:
+            z_norm = -pos_evidence
+        else:
+            z_norm = -max(margin_isch, margin_bld)
+
+        slice_logits[i] = [z_norm, margin_isch, margin_bld]
+
+    # Prioritaskan ground-truth label asli dataset jika tersedia (selaras test_runner.py)
+    if y_true_labels is not None:
+        cls_gt_slice = np.asarray(y_true_labels, dtype=int)
+        if len(cls_gt_slice) != total_slices:
+            raise ValueError(
+                f"Mismatch jumlah y_true_labels ({len(cls_gt_slice)}) vs slice ({total_slices})"
+            )
+        return slice_logits, cls_gt_slice
+
+    if y_true_masks is None:
+        return slice_logits, None
+
+    if y_true_masks.ndim == 4 and y_true_masks.shape[1] == 2:
+        y_true_masks = np.transpose(y_true_masks, (0, 2, 3, 1))
+
+    gt_isch_px = y_true_masks[:, :, :, 0].reshape(total_slices, -1).sum(axis=1)
+    gt_bld_px = y_true_masks[:, :, :, 1].reshape(total_slices, -1).sum(axis=1)
+
+    cls_gt_slice = np.zeros(total_slices, dtype=int)
+    for i in range(total_slices):
+        g_isch = gt_isch_px[i] >= gt_min_lesion_pixels
+        g_bld = gt_bld_px[i] >= gt_min_lesion_pixels
+        if g_isch and g_bld:
+            cls_gt_slice[i] = 1 if gt_isch_px[i] >= gt_bld_px[i] else 2
+        elif g_isch:
+            cls_gt_slice[i] = 1
+        elif g_bld:
+            cls_gt_slice[i] = 2
+        else:
+            cls_gt_slice[i] = 0
+
+    return slice_logits, cls_gt_slice
 
 def compute_hd95_binary(pred_binary, gt_binary, voxel_spacing=(1.0, 1.0)):
     """Hitung 95th percentile Hausdorff Distance (HD95) biner menggunakan distance_transform_edt.
@@ -124,7 +302,18 @@ class ExperimentLogger:
         return path
 
     def compute_metrics(
-        self, y_true_masks, y_pred_masks, y_pred_probs=None, compute_hd95=False
+        self,
+        y_true_masks,
+        y_pred_masks,
+        y_pred_probs=None,
+        y_true_labels=None,
+        compute_hd95=False,
+        pixel_spacings=None,
+        use_lcca=True,
+        min_lesion_pixels=None,
+        tau_isch=0.50,
+        tau_bld=0.50,
+        temperature=1.0,
     ):
         if hasattr(y_true_masks, "cpu"):
             y_true_masks = y_true_masks.cpu().numpy()
@@ -132,20 +321,47 @@ class ExperimentLogger:
             y_pred_masks = y_pred_masks.cpu().numpy()
         if y_pred_probs is not None and hasattr(y_pred_probs, "cpu"):
             y_pred_probs = y_pred_probs.cpu().numpy()
+        if y_true_labels is not None and hasattr(y_true_labels, "cpu"):
+            y_true_labels = y_true_labels.cpu().numpy()
 
-        # Pastikan shape format kanal berada di belakang [N, H, W, 2] atau ditranspose jika [N, 2, H, W]
+        # Pastikan shape format kanal berada di belakang [N, H, W, 2]
         if y_true_masks.ndim == 4 and y_true_masks.shape[1] == 2:
             y_true_masks = np.transpose(y_true_masks, (0, 2, 3, 1))
         if y_pred_masks.ndim == 4 and y_pred_masks.shape[1] == 2:
             y_pred_masks = np.transpose(y_pred_masks, (0, 2, 3, 1))
+        if (
+            y_pred_probs is not None
+            and y_pred_probs.ndim == 4
+            and y_pred_probs.shape[1] == 2
+        ):
+            y_pred_probs = np.transpose(y_pred_probs, (0, 2, 3, 1))
 
         total_slices = len(y_true_masks)
+
+        if min_lesion_pixels is None:
+            min_lesion_pixels = (
+                CONFIG["min_lesion_pixels"]
+                if "CONFIG" in globals() and "min_lesion_pixels" in CONFIG
+                else 10
+            )
+
+        # Filtering komponen terhubung 8-tetangga (LCCA) pada masker prediksi
+        eval_pred_masks = y_pred_masks.copy().astype(np.uint8)
+        if use_lcca:
+            for i in range(total_slices):
+                eval_pred_masks[i, :, :, 0] = filter_lcca_mask_2d(
+                    eval_pred_masks[i, :, :, 0], min_lesion_pixels
+                )
+                eval_pred_masks[i, :, :, 1] = filter_lcca_mask_2d(
+                    eval_pred_masks[i, :, :, 1], min_lesion_pixels
+                )
 
         # ==================== 1. METRIK SEGMENTASI PIKSEL (2 KANAL) ====================
         dsc_per_class = []
         iou_per_class = []
         prec_per_class = []
         rec_per_class = []
+        hd95_per_class_raw = []
         hd95_per_class = []
 
         class_names_2ch = ["Ischemia", "Bleeding"]
@@ -153,7 +369,7 @@ class ExperimentLogger:
         # 2 Kanal independen: 0 = Ischemia, 1 = Bleeding
         for c in range(2):
             gt_bin = y_true_masks[:, :, :, c].astype(bool)
-            pred_bin = y_pred_masks[:, :, :, c].astype(bool)
+            pred_bin = eval_pred_masks[:, :, :, c].astype(bool)
 
             intersection = np.logical_and(pred_bin, gt_bin).sum()
             union = np.logical_or(pred_bin, gt_bin).sum()
@@ -172,14 +388,14 @@ class ExperimentLogger:
             prec_per_class.append(float(precision))
             rec_per_class.append(float(recall))
 
-            # HD95 Kalkulasi (Iterasi Per-Slice 2D per Kanal)
+            # HD95 Kalkulasi dengan Pixel Spacing Terkalibrasi (mm/px)
             if compute_hd95:
                 print(
-                    f"   📏 Menghitung HD95 untuk Kanal {c} ({class_names_2ch[c]}) pada {total_slices} slice..."
+                    f"   📏 Menghitung HD95 untuk Kanal {c} ({class_names_2ch[c]})"
+                    f" pada {total_slices} slice..."
                 )
                 hd95_slice_list = []
 
-                # Gunakan tqdm jika tersedia, atau perulangan biasa dengan status
                 for i in range(total_slices):
                     gt_2d = gt_bin[i]
                     pred_2d = pred_bin[i]
@@ -187,57 +403,92 @@ class ExperimentLogger:
                     if not gt_2d.any() and not pred_2d.any():
                         continue
 
+                    spacing_i = (
+                        (float(pixel_spacings[i, 0]), float(pixel_spacings[i, 1]))
+                        if pixel_spacings is not None
+                        else (1.0, 1.0)
+                    )
+
                     hd_val = compute_hd95_binary(
-                        pred_2d, gt_2d, voxel_spacing=(1.0, 1.0)  # type: ignore
+                        pred_2d, gt_2d, voxel_spacing=spacing_i
                     )
                     if not np.isnan(hd_val):
                         hd95_slice_list.append(hd_val)
 
                 hd95_val = float(np.mean(hd95_slice_list)) if hd95_slice_list else None
+                hd95_per_class_raw.append(hd95_val)
                 hd95_per_class.append(
                     round(hd95_val, 4) if hd95_val is not None else None
                 )
                 print(f"   ✓ HD95 {class_names_2ch[c]} Selesai: {hd95_per_class[-1]}")
             else:
+                hd95_per_class_raw.append(None)
                 hd95_per_class.append(None)
 
-        # Rata-rata metrik untuk kedua kanal lesi
+        # Rata-rata metrik untuk kedua kanal lesi (dari float mentah sebelum pembulatan)
         mean_dsc_lesion = float(np.mean(dsc_per_class))
         mean_iou_lesion = float(np.mean(iou_per_class))
         mean_prec_lesion = float(np.mean(prec_per_class))
         mean_rec_lesion = float(np.mean(rec_per_class))
 
-        valid_hd95_lesions = [v for v in hd95_per_class if v is not None]
+        valid_hd95_lesions = [v for v in hd95_per_class_raw if v is not None]
         mean_hd95_lesion = (
             float(np.mean(valid_hd95_lesions)) if valid_hd95_lesions else None
         )
 
         # ==================== 2. METRIK KLASIFIKASI DERIVATIF 3-KELAS (SLICE LEVEL) ====================
-        min_lesion_pixels = CONFIG["min_lesion_pixels"]
+        if use_lcca:
+            isch_signal_pred = np.array([
+                get_largest_island_area(eval_pred_masks[i, :, :, 0])
+                for i in range(total_slices)
+            ])
+            bleed_signal_pred = np.array([
+                get_largest_island_area(eval_pred_masks[i, :, :, 1])
+                for i in range(total_slices)
+            ])
+        else:
+            isch_signal_pred = (
+                eval_pred_masks[:, :, :, 0].reshape(total_slices, -1).sum(axis=1)
+            )
+            bleed_signal_pred = (
+                eval_pred_masks[:, :, :, 1].reshape(total_slices, -1).sum(axis=1)
+            )
 
-        # Total piksel per kanal lesi per slice [B] dari format 2-kanal
-        isch_pixels_pred = (
-            y_pred_masks[:, :, :, 0].reshape(total_slices, -1).sum(axis=1)
+        # Jembatan Probabilitas 3-Kelas & Ground Truth Slice (prioritas y_true_labels dari NPZ)
+        probs_for_slice = (
+            y_pred_probs
+            if y_pred_probs is not None
+            else eval_pred_masks.astype(np.float32)
         )
-        bleed_pixels_pred = (
-            y_pred_masks[:, :, :, 1].reshape(total_slices, -1).sum(axis=1)
+        slice_logits, derived_cls_gt = derive_slice_logits_and_gt(
+            y_true_masks=y_true_masks,
+            y_pred_probs=probs_for_slice,
+            y_pred_masks=eval_pred_masks,
+            y_true_labels=y_true_labels,
+            tau_isch=tau_isch,
+            tau_bld=tau_bld,
+            min_island_px=min_lesion_pixels,
+            gt_min_lesion_pixels=10,
         )
+        cls_gt_slice = (
+            np.asarray(y_true_labels, dtype=int)
+            if y_true_labels is not None
+            else derived_cls_gt
+        )
+        if cls_gt_slice is None:
+            raise ValueError("Ground truth label slice tidak tersedia.")
 
-        isch_pixels_gt = y_true_masks[:, :, :, 0].reshape(total_slices, -1).sum(axis=1)
-        bleed_pixels_gt = y_true_masks[:, :, :, 1].reshape(total_slices, -1).sum(axis=1)
+        slice_probs = apply_temperature_scaling(slice_logits, T=temperature)
 
-        # Penentuan label 3-kelas per slice (0: Normal, 1: Ischemia, 2: Bleeding)
+        # Penentuan label prediksi 3-kelas per slice (0: Normal, 1: Ischemia, 2: Bleeding)
         cls_pred_slice = np.zeros(total_slices, dtype=int)
-        cls_gt_slice = np.zeros(total_slices, dtype=int)
-
         for i in range(total_slices):
-            # Decision Prediksi berdasarkan dominasi kanal & min_lesion_pixels
-            p_isch = isch_pixels_pred[i] >= min_lesion_pixels
-            p_bleed = bleed_pixels_pred[i] >= min_lesion_pixels
+            p_isch = (isch_signal_pred[i] > 0) and (isch_signal_pred[i] >= min_lesion_pixels)
+            p_bleed = (bleed_signal_pred[i] > 0) and (bleed_signal_pred[i] >= min_lesion_pixels)
 
             if p_isch and p_bleed:
                 cls_pred_slice[i] = (
-                    1 if isch_pixels_pred[i] >= bleed_pixels_pred[i] else 2
+                    1 if isch_signal_pred[i] >= bleed_signal_pred[i] else 2
                 )
             elif p_isch:
                 cls_pred_slice[i] = 1
@@ -245,19 +496,6 @@ class ExperimentLogger:
                 cls_pred_slice[i] = 2
             else:
                 cls_pred_slice[i] = 0  # Normal
-
-            # Decision Ground Truth
-            g_isch = isch_pixels_gt[i] >= min_lesion_pixels
-            g_bleed = bleed_pixels_gt[i] >= min_lesion_pixels
-
-            if g_isch and g_bleed:
-                cls_gt_slice[i] = 1 if isch_pixels_gt[i] >= bleed_pixels_gt[i] else 2
-            elif g_isch:
-                cls_gt_slice[i] = 1
-            elif g_bleed:
-                cls_gt_slice[i] = 2
-            else:
-                cls_gt_slice[i] = 0  # Normal
 
         # Confusion Matrix 3x3 (Normal, Ischemia, Bleeding)
         cls_cm = confusion_matrix(cls_gt_slice, cls_pred_slice, labels=[0, 1, 2])
@@ -272,41 +510,27 @@ class ExperimentLogger:
             cls_gt_slice, cls_pred_slice, average="macro", zero_division=0
         )
         cls_mcc = matthews_corrcoef(cls_gt_slice, cls_pred_slice)
+        cls_kappa = cohen_kappa_score(cls_gt_slice, cls_pred_slice)
 
-        # Slice-Level Probabilities per Class (Macro-Averaged One-vs-Rest Binary AUC)
         cls_auc = 0.0
         try:
-            if y_pred_probs is not None:
-                if y_pred_probs.ndim == 4 and y_pred_probs.shape[1] == 2:
-                    bg_prob = np.clip(
-                        1.0 - (y_pred_probs[:, 0, :, :] + y_pred_probs[:, 1, :, :]),
-                        0,
-                        1,
-                    )
-                    probs_3ch = np.stack(
-                        [bg_prob, y_pred_probs[:, 0, :, :], y_pred_probs[:, 1, :, :]],
-                        axis=1,
-                    )
-                else:
-                    probs_3ch = y_pred_probs
+            unique_classes = np.unique(cls_gt_slice)
+            if len(unique_classes) > 1:
+                auc_scores = []
+                for c_idx in range(3):
+                    binary_gt = (cls_gt_slice == c_idx).astype(int)
+                    if len(np.unique(binary_gt)) > 1:
+                        score_c = roc_auc_score(binary_gt, slice_probs[:, c_idx])
+                        auc_scores.append(score_c)
 
-                # Rata-rata spasial per kanal -> shape [N, 3]
-                slice_probs = probs_3ch.reshape(probs_3ch.shape[0], 3, -1).mean(axis=2)
-
-                unique_classes = np.unique(cls_gt_slice)
-                if len(unique_classes) > 1:
-                    auc_scores = []
-                    for c_idx in range(3):
-                        binary_gt = (cls_gt_slice == c_idx).astype(int)
-                        if len(np.unique(binary_gt)) > 1:
-                            score_c = roc_auc_score(binary_gt, slice_probs[:, c_idx])
-                            auc_scores.append(score_c)
-
-                    if auc_scores:
-                        cls_auc = float(np.mean(auc_scores))
+                if auc_scores:
+                    cls_auc = float(np.mean(auc_scores))
         except Exception as e:
-            print(f"⚠️ AUC calculation skipped: {e}")
+            print(f"AUC calculation skipped: {e}")
             cls_auc = 0.0
+
+        nll_val = compute_nll(slice_probs, cls_gt_slice)
+        ece_val = compute_ece(slice_probs, cls_gt_slice, n_bins=10)
 
         # Susun Kamus Hasil per Kelas (Ischemia & Bleeding)
         per_class_res = {}
@@ -330,13 +554,16 @@ class ExperimentLogger:
                 "mean_lesion_hd95": (
                     round(mean_hd95_lesion, 4) if mean_hd95_lesion is not None else None
                 ),
-                # Slice-Level Klasifikasi Biner
+                # Slice-Level Klasifikasi 3-Kelas
                 "slice_cls_accuracy": round(float(cls_acc), 4),
                 "slice_cls_precision": round(float(cls_prec_macro), 4),
                 "slice_cls_recall": round(float(cls_rec_macro), 4),
                 "slice_cls_f1": round(float(cls_f1_macro), 4),
                 "slice_cls_mcc": round(float(cls_mcc), 4),
+                "slice_cls_cohen_kappa": round(float(cls_kappa), 4),
                 "slice_cls_auc": round(float(cls_auc), 4),
+                "slice_cls_nll": round(float(nll_val), 4),
+                "slice_cls_ece": round(float(ece_val), 4),
             },
             "per_class_metrics": per_class_res,
         }

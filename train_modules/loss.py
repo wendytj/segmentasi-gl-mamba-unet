@@ -200,16 +200,8 @@ class DiceLoss(nn.Module):
 
 
 class TverskyLoss(nn.Module):
-    """Multi-Channel Binary Tversky Loss (Global Batch-Wise Accumulation)."""
-
-    def __init__(
-        self,
-        alpha: float = 0.3,
-        beta: float = 0.7,
-        smooth: float = 1e-5,
-        is_generalized: bool = False,
-        include_background: bool = True,
-    ):
+    def __init__(self, alpha: float = 0.3, beta: float = 0.7, smooth: float = 1e-5,
+        is_generalized: bool = False, include_background: bool = True):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -219,14 +211,11 @@ class TverskyLoss(nn.Module):
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits, targets = _align_shapes(logits, targets)
-
         probs = torch.sigmoid(logits)
 
         if self.is_generalized:
             probs_flat = probs.contiguous().view(probs.size(0), probs.size(1), -1)
-            targets_flat = targets.contiguous().view(
-                targets.size(0), targets.size(1), -1
-            )
+            targets_flat = targets.contiguous().view(targets.size(0), targets.size(1), -1)
             tp = torch.sum(probs_flat * targets_flat, dim=-1)
             fp = torch.sum(probs_flat * (1.0 - targets_flat), dim=-1)
             fn = torch.sum((1.0 - probs_flat) * targets_flat, dim=-1)
@@ -236,21 +225,15 @@ class TverskyLoss(nn.Module):
             weights = weights / (torch.sum(weights, dim=-1, keepdim=True) + self.smooth)
 
             num = torch.sum(weights * tp, dim=-1) + self.smooth
-            den = (
-                torch.sum(weights * (tp + self.alpha * fp + self.beta * fn), dim=-1)
-                + self.smooth
-            )
+            den = (torch.sum(weights * (tp + self.alpha * fp + self.beta * fn), dim=-1) + self.smooth)
             tversky_score = num / den
             return torch.mean(1.0 - tversky_score)
         else:
-            # 🌟 Standar Global Batch-Wise Sum
             tp = torch.sum(probs * targets, dim=(0, 2, 3))
             fp = torch.sum(probs * (1.0 - targets), dim=(0, 2, 3))
             fn = torch.sum((1.0 - probs) * targets, dim=(0, 2, 3))
 
-            tversky_score = (tp + self.smooth) / (
-                tp + self.alpha * fp + self.beta * fn + self.smooth
-            )
+            tversky_score = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
             return torch.mean(1.0 - tversky_score)
 
 
@@ -334,27 +317,16 @@ class GeneralizedSurfaceLoss(nn.Module):
 
 
 class CompoundLoss(nn.Module):
-    """Wrapper untuk menggabungkan dua atau lebih Loss Component."""
-
-    def __init__(
-        self,
-        loss_a: nn.Module,
-        loss_b: nn.Module,
-        weight_a: float = 1.0,
-        weight_b: float = 1.0,
-    ):
+    def __init__(self, loss_a: nn.Module, loss_b: nn.Module,
+         weight_a: float = 1.0, weight_b: float = 1.0,):
         super().__init__()
         self.loss_a = loss_a
         self.loss_b = loss_b
         self.weight_a = weight_a
         self.weight_b = weight_b
 
-    def forward(
-        self,
-        logits: torch.Tensor,
-        targets: torch.Tensor,
-        dtm_targets: torch.Tensor = None,  # type: ignore
-    ) -> torch.Tensor:
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor,
+        dtm_targets: torch.Tensor = None) -> torch.Tensor:
         if isinstance(self.loss_a, GeneralizedSurfaceLoss):
             val_a = self.loss_a(logits, targets, dtm_targets)
         else:
@@ -411,7 +383,6 @@ def build_loss_criterion(
                 is_generalized=is_generalized,
             )
         elif name in ["ce"]:
-
             class CustomBCELoss(nn.Module):
                 def __init__(self, pos_weight=None):
                     super().__init__()
@@ -420,7 +391,6 @@ def build_loss_criterion(
                 def forward(self, logits, targets):
                     logits, targets = _align_shapes(logits, targets)
                     return self.bce(logits.float(), targets.float())
-
             pos_w = (
                 weights.view(1, -1, 1, 1).float().to(weights.device)
                 if weights is not None

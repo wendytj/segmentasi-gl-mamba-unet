@@ -19,6 +19,7 @@ from architectures.patcher import apply_mamba_patch
 apply_mamba_patch()
 
 # Import Arsitektur & Loaders
+from architectures.GLMambaUNet import GLMambaUNet
 from architectures.HybridDWTGLMambaUNet import HybridDWTGLMambaUNet
 from loaders.LessionSegLoader import get_stroke_segmentation_dataloaders
 from loggers.experiment_logger import ExperimentLogger
@@ -27,7 +28,7 @@ from loggers.experiment_logger import ExperimentLogger
 from train_modules.builder import configure_hybrid_fine_tuning
 from train_modules.configs import CONFIG, parse_args
 from train_modules.pipeline import run_training_pipeline
-from train_modules.utils import run_mock_test, sanitize_all_hparams
+from train_modules.utils import extract_pixel_spacings, run_mock_test, sanitize_all_hparams
 
 
 def main():
@@ -45,10 +46,20 @@ def main():
         CONFIG["in_channels"] = 3
         print("💡 Auto-detected 3-channel dataset! Mengubah in_channels=3.")
 
+    arch = str(CONFIG.get("arch", "hybrid_dwt_glmamba_unet")).lower()
+    CONFIG["arch"] = arch
+    if arch == "gl_mamba_unet":
+        CONFIG["from_scratch"] = True
+
+    if CONFIG.get("from_scratch", False):
+        CONFIG["finetune_strategy"] = "full"
+        CONFIG["peft_method"] = "none"
+        CONFIG["encoder_lr_ratio"] = 1.0
+        CONFIG["lr_conv_ratio"] = 1.0
+        CONFIG["pretrained_path"] = None
+
     # Hitung Effective LR berdasarkan Batch Size
-
     effective_bs = CONFIG["batch_size"] * CONFIG["accumulation_steps"]
-
     CONFIG["effective_lr"] = CONFIG["learning_rate"] * (effective_bs / 16) ** 0.5
 
     # Seed Reproducibility
@@ -60,9 +71,17 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"🚀 Memulai Eksekusi pada Perangkat: {device}")
     print(
+        f"🧠 Arch: {CONFIG['arch']} | From Scratch: {CONFIG['from_scratch']} | "
+        f"Strategy: {CONFIG['finetune_strategy']} | PEFT: {CONFIG['peft_method']}"
+    )
+    print(
         f"💡 Base LR: {CONFIG['learning_rate']} | Effective LR (Effective Batch Size"
         f" {effective_bs}): {CONFIG['effective_lr']:.6f} | Encoder LR"
         f" Ratio: {CONFIG['encoder_lr_ratio']}x"
+    )
+    print(
+        f"⏱️  Epochs: {CONFIG['max_epochs']} | Warmup: {CONFIG['warmup_epochs']} | "
+        f"Patience: {CONFIG['early_stop_patience']} | Loss: {CONFIG['loss_type']}"
     )
 
     use_bf16 = torch.cuda.is_bf16_supported()
@@ -98,23 +117,37 @@ def main():
 
     class_names = ["Ischemia", "Bleeding"]
 
-    # 2. Inisialisasi Arsitektur Hybrid DWT-GLMamba UNet
-    model = HybridDWTGLMambaUNet(
-        in_channels=CONFIG["in_channels"],
-        num_classes=CONFIG["num_classes"],
-        dwt_embed_dim=CONFIG["embed_dim"],
-    ).to(device)
+    if CONFIG["arch"] == "gl_mamba_unet":
+        model = GLMambaUNet(
+            in_channels=CONFIG["in_channels"],
+            num_classes=CONFIG["num_classes"],
+            d_state=CONFIG["mamba_d_state"],
+            d_conv=CONFIG["mamba_d_conv"],
+            expand=CONFIG["mamba_expand"],
+        ).to(device)
+        print("🔓 [From Scratch] Menggunakan GL-Mamba UNet murni (tanpa DWT Encoder).")
+    else:
+        model = HybridDWTGLMambaUNet(
+            in_channels=CONFIG["in_channels"],
+            num_classes=CONFIG["num_classes"],
+            dwt_embed_dim=CONFIG["embed_dim"],
+            d_state=CONFIG["mamba_d_state"],
+            d_conv=CONFIG["mamba_d_conv"],
+            expand=CONFIG["mamba_expand"],
+        ).to(device)
+        if not CONFIG["from_scratch"]:
+            model.load_dwt_pretrained(CONFIG["pretrained_path"])
+        else:
+            print(
+                "🔓 [From Scratch] Melewati load_dwt_pretrained(); "
+                "seluruh parameter diinisialisasi acak."
+            )
 
-    # 3. Load Pretrained Weights DWT-Mamba dari Stage 1
-    model.load_dwt_pretrained(CONFIG["pretrained_path"])
-
-    # 4. Konfigurasi Strategi Fine-Tuning & Differential LR Parameter Groups
     model, dora_magnitude_params = configure_hybrid_fine_tuning(model, CONFIG)
-    model = model.to(device).to(memory_format=torch.channels_last)  # type: ignore
+    model = model.to(device).to(memory_format=torch.channels_last)
 
     raw_model = model
 
-    # 5. Inisialisasi Experiment Logger
     clean_hparams = sanitize_all_hparams(CONFIG)
     logger = ExperimentLogger(
         save_dir=f"./logs/{CONFIG['experiment_code']}",
@@ -136,6 +169,12 @@ def main():
     transforms = (gpu_train_transform, gpu_eval_transform)
     amp_params = (amp_dtype, use_bf16, scaler)
 
+    pixel_spacings = extract_pixel_spacings(
+        npz_path=CONFIG["npz_path"],
+        split_config=CONFIG.get("split_config", "split_80_10_10"),
+        fold_idx=0,
+    )
+
     # 7. Eksekusi Training Pipeline Stage 2
     run_training_pipeline(
         model=model,
@@ -145,8 +184,9 @@ def main():
         amp_params=amp_params,
         logger=logger,
         device=device,
-        train_eval_loader=train_eval_loader,  # Pass parameter groups langsung ke optimizer builder
+        train_eval_loader=train_eval_loader,
         dora_magnitude_params=dora_magnitude_params,
+        pixel_spacings=pixel_spacings,
     )
 
 

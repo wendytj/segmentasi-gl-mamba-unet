@@ -5,7 +5,6 @@ from tqdm import tqdm
 
 
 def compute_quick_batch_dsc(preds, masks, num_classes=2):
-    """Kalkulasi cepat Mean DSC khusus 2 kanal biner berbasis tensor GPU murni."""
     dscs = []
     for c in range(num_classes):
         pred_c = preds[:, c] == 1 if preds.ndim == 4 else preds == c
@@ -14,7 +13,6 @@ def compute_quick_batch_dsc(preds, masks, num_classes=2):
         intersection = (pred_c & gt_c).sum().float()
         cardinality = pred_c.sum().float() + gt_c.sum().float()
 
-        # Hitung langsung di tensor tanpa .item() agar tidak sync ke CPU
         dsc_c = torch.where(
             cardinality > 0,
             (2.0 * intersection) / (cardinality + 1e-6),
@@ -22,7 +20,6 @@ def compute_quick_batch_dsc(preds, masks, num_classes=2):
         )
         dscs.append(dsc_c)
 
-    # Rata-rata di atas tensor GPU, baru di-item-kan sekali di luar jika diperlukan
     mean_dsc = torch.stack(dscs).mean()
     return mean_dsc.item()
 
@@ -287,7 +284,7 @@ def evaluate(
 
             all_true_masks.append(masks.cpu().numpy().astype(np.uint8))
             all_pred_masks.append(preds.cpu().numpy().astype(np.uint8))
-            all_pred_probs.append(probs.cpu().numpy().astype(np.float16))
+            all_pred_probs.append(probs.cpu().numpy().astype(np.float32))
 
             if i % 5 == 0 or (i + 1) == len(dataloader):
                 pbar.set_postfix({"loss": f"{(running_loss / total_samples):.4f}"})

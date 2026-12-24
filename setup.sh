@@ -13,7 +13,7 @@ pip install --no-deps https://github.com/Dao-AILab/causal-conv1d/releases/downlo
 pip install --no-deps https://github.com/state-spaces/mamba/releases/download/v2.3.2.post1/mamba_ssm-2.3.2.post1+cu12torch2.6cxx11abiTRUE-cp311-cp311-linux_x86_64.whl
 
 echo "📚 [3/4] Installing Python dependencies & gdown..."
-pip install einops huggingface_hub transformers pandas scikit-learn matplotlib seaborn gdown pandas peft
+pip install --no-deps einops huggingface_hub transformers pandas scikit-learn matplotlib seaborn gdown pandas peft 
 
 echo "📂 [4/4] Preparing Dataset & Pretrained Weights..."
 mkdir -p data

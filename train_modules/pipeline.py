@@ -14,15 +14,54 @@ from fine_tuning.peft_wrapper import CONV_TARGET_MODULES
 
 
 def build_optimizer_and_scheduler(
-    model: HybridDWTGLMambaUNet, config, dora_magnitude_params=None
+    model, config, dora_magnitude_params=None
 ):
-    """Membentuk AdamW Optimizer dengan 5-Tier Differential Learning Rate khusus Stage 2 Hybrid DWT-GLMamba UNet."""
+    """Membentuk AdamW Optimizer: 1 group seragam (base_lr) untuk FS, atau differential LR untuk Hybrid Pretrained/PEFT."""
     base_lr = config["effective_lr"]
     encoder_lr_ratio = config["encoder_lr_ratio"]
     lr_conv_ratio = config["lr_conv_ratio"]
     weight_decay = config["weight_decay"]
+    arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
+    from_scratch = bool(config.get("from_scratch", False)) or arch == "gl_mamba_unet"
     strategy = config.get("finetune_strategy", "peft").lower()
     peft_method = config.get("peft_method", "none").upper()
+
+    # Mode From Scratch (GL-Mamba UNet FS & Hybrid All-FS): 1 Parameter Group Seragam
+    if from_scratch or not hasattr(model, "dwt_encoder"):
+        all_params = [p for p in model.parameters() if p.requires_grad]
+        all_count = sum(p.numel() for p in all_params)
+        optimizer_grouped_parameters = [
+            {
+                "params": all_params,
+                "lr": base_lr,
+                "weight_decay": weight_decay,
+                "name": "all_from_scratch",
+            }
+        ]
+        optimizer = optim.AdamW(optimizer_grouped_parameters, eps=1e-6)
+        print("⚙️ [From Scratch AdamW Optimizer Setup]")
+        print(
+            " 🎯 Total Parameter Dilatih (Optimized):"
+            f" {all_count:,} params across 1 uniform group"
+        )
+        print(
+            f" └─ 1. All Parameters (From Scratch)    : {len(all_params):>3d} tensors |"
+            f" {all_count:>10,} params | LR: {base_lr:.6f} (1.00x)"
+        )
+        warmup_epochs = config["warmup_epochs"]
+        max_epochs = config["max_epochs"]
+        scheduler_warmup = LinearLR(
+            optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
+        )
+        scheduler_decay = CosineAnnealingLR(
+            optimizer, T_max=max_epochs - warmup_epochs, eta_min=base_lr * 0.01
+        )
+        scheduler = SequentialLR(
+            optimizer,
+            schedulers=[scheduler_warmup, scheduler_decay],
+            milestones=[warmup_epochs],
+        )
+        return optimizer, scheduler
 
     dwt_lr = base_lr * encoder_lr_ratio
     conv_lr = dwt_lr * lr_conv_ratio
@@ -234,19 +273,50 @@ def evaluate_best_checkpoints(
     val_loader,
     test_loader,
     gpu_eval_transform,
+    amp_dtype,
     evaluate_fn=None,
+    pixel_spacings=None,
 ):
+    has_any_spacing = bool(
+        pixel_spacings and any(v is not None for v in pixel_spacings.values())
+    )
+    hd95_unit = "mm" if has_any_spacing else "px"
     print(
         "\n🧪 Mengevaluasi Performance (Train, Val, Test Set) untuk Ketiga"
-        " Model Best Checkpoint (DSC, MCC, Loss)..."
+        f" Model Best Checkpoint (DSC, MCC, Loss | LCCA + HD95 {hd95_unit})..."
     )
 
     eval_func = evaluate_fn if evaluate_fn is not None else evaluate
+    spacings_map = pixel_spacings or {"train": None, "val": None, "test": None}
 
-    def wrap_eval_results(eval_tuple):
+    def _extract_loader_labels(loader):
+        if loader is None or not hasattr(loader, "dataset"):
+            return None
+        lbls = getattr(loader.dataset, "labels", None)
+        if lbls is None:
+            return None
+        return lbls.cpu().numpy() if hasattr(lbls, "cpu") else lbls
+
+    def wrap_eval_results(eval_tuple, split_spacings=None, split_labels=None):
         if eval_tuple is None or eval_tuple[0] is None:
             return None, None
-        metrics_dict, cm = logger.compute_metrics(*eval_tuple, compute_hd95=True)
+        if split_spacings is not None:
+            assert len(split_spacings) == len(eval_tuple[0]), (
+                f"Jumlah sampel ({len(eval_tuple[0])}) tidak cocok dengan "
+                f"pixel_spacing ({len(split_spacings)})"
+            )
+        if split_labels is not None:
+            assert len(split_labels) == len(eval_tuple[0]), (
+                f"Jumlah sampel ({len(eval_tuple[0])}) tidak cocok dengan "
+                f"labels ({len(split_labels)})"
+            )
+        metrics_dict, cm = logger.compute_metrics(
+            *eval_tuple,
+            y_true_labels=split_labels,
+            compute_hd95=True,
+            pixel_spacings=split_spacings,
+            use_lcca=True,
+        )
         res_dict = {
             "confusion_matrix": cm.tolist() if hasattr(cm, "tolist") else cm,
             "global_metrics": metrics_dict["global_metrics"],
@@ -290,6 +360,7 @@ def evaluate_best_checkpoints(
                 criterion,
                 device,
                 gpu_eval_transform,
+                amp_dtype,
                 desc=f"Eval Train ({desc_tag})",
             )
             va_eval = eval_func(
@@ -298,6 +369,7 @@ def evaluate_best_checkpoints(
                 criterion,
                 device,
                 gpu_eval_transform,
+                amp_dtype,
                 desc=f"Eval Val ({desc_tag})",
             )
 
@@ -309,6 +381,7 @@ def evaluate_best_checkpoints(
                     criterion,
                     device,
                     gpu_eval_transform,
+                    amp_dtype,
                     desc=f"Testing ({desc_tag})",
                 )
 
@@ -323,17 +396,23 @@ def evaluate_best_checkpoints(
         va_raw = extract_raw_tuple(va_eval)
         te_raw = extract_raw_tuple(te_eval)
 
-        tr_res, _ = wrap_eval_results(tr_raw)
-        va_res, _ = wrap_eval_results(va_raw)
-        te_res, cm_te = wrap_eval_results(te_raw)
+        tr_res, _ = wrap_eval_results(
+            tr_raw, spacings_map.get("train"), _extract_loader_labels(train_eval_loader)
+        )
+        va_res, _ = wrap_eval_results(
+            va_raw, spacings_map.get("val"), _extract_loader_labels(val_loader)
+        )
+        te_res, cm_te = wrap_eval_results(
+            te_raw, spacings_map.get("test"), _extract_loader_labels(test_loader)
+        )
 
-        del tr_raw, va_raw, tr_eval, va_eval, checkpoint, model_state
+        del tr_raw, va_raw, te_raw, tr_eval, va_eval, te_eval, checkpoint, model_state
         gc.collect()
 
-        return tr_res, va_res, te_res, cm_te, te_raw
+        return tr_res, va_res, te_res, cm_te
 
     # 1. Evaluasi Best DSC Checkpoint
-    tr_dsc_res, va_dsc_res, te_dsc_res, cm_dsc, te_raw_dsc = eval_single_checkpoint(
+    tr_dsc_res, va_dsc_res, te_dsc_res, cm_dsc = eval_single_checkpoint(
         path_best_val_dsc, f"Best DSC (Ep {best_dsc_epoch})"
     )
 
@@ -345,15 +424,14 @@ def evaluate_best_checkpoints(
         print(
             f"   ℹ️ Best MCC berada pada epoch yang sama dengan Best DSC (Ep {best_mcc_epoch}), mereuse hasil evaluasi..."
         )
-        tr_mcc_res, va_mcc_res, te_mcc_res, cm_mcc, te_raw_mcc = (
+        tr_mcc_res, va_mcc_res, te_mcc_res, cm_mcc = (
             tr_dsc_res,
             va_dsc_res,
             te_dsc_res,
             cm_dsc,
-            te_raw_dsc,
         )
     else:
-        tr_mcc_res, va_mcc_res, te_mcc_res, cm_mcc, te_raw_mcc = eval_single_checkpoint(
+        tr_mcc_res, va_mcc_res, te_mcc_res, cm_mcc = eval_single_checkpoint(
             path_best_val_mcc, f"Best MCC (Ep {best_mcc_epoch})"
         )
 
@@ -365,34 +443,30 @@ def evaluate_best_checkpoints(
         print(
             f"   ℹ️ Best Loss berada pada epoch yang sama dengan Best DSC (Ep {best_loss_epoch}), mereuse hasil evaluasi..."
         )
-        tr_loss_res, va_loss_res, te_loss_res, cm_loss, te_raw_loss = (
+        tr_loss_res, va_loss_res, te_loss_res, cm_loss = (
             tr_dsc_res,
             va_dsc_res,
             te_dsc_res,
             cm_dsc,
-            te_raw_dsc,
         )
     elif best_loss_epoch == best_mcc_epoch:
         print(
             f"   ℹ️ Best Loss berada pada epoch yang sama dengan Best MCC (Ep {best_loss_epoch}), mereuse hasil evaluasi..."
         )
-        tr_loss_res, va_loss_res, te_loss_res, cm_loss, te_raw_loss = (
+        tr_loss_res, va_loss_res, te_loss_res, cm_loss = (
             tr_mcc_res,
             va_mcc_res,
             te_mcc_res,
             cm_mcc,
-            te_raw_mcc,
         )
     else:
-        tr_loss_res, va_loss_res, te_loss_res, cm_loss, te_raw_loss = (
-            eval_single_checkpoint(
-                path_best_val_loss, f"Best Loss (Ep {best_loss_epoch})"
-            )
+        tr_loss_res, va_loss_res, te_loss_res, cm_loss = eval_single_checkpoint(
+            path_best_val_loss, f"Best Loss (Ep {best_loss_epoch})"
         )
 
     # Export Logging & Visualisasi Dashboard
     logger.export_csv()
-    if te_raw_dsc is not None:
+    if te_dsc_res is not None:
         logger.plot_learning_curves(
             test_res=te_dsc_res, filename="training_dashboard.png"
         )
@@ -419,6 +493,7 @@ def evaluate_best_checkpoints(
                     "channel_labels": ["Ischemia", "Bleeding"],
                     "train_pixel_counts_matrix": pc_list,
                     "pos_weights": cw_list,
+                    "hd95_unit": hd95_unit,
                 },
                 "hyperparameters": getattr(logger, "hparams", {}),
                 "model_by_val_dsc": {
@@ -518,6 +593,7 @@ def run_training_pipeline(
     device,
     train_eval_loader,
     dora_magnitude_params,
+    pixel_spacings=None,
 ):
     train_loader, val_loader, test_loader = loaders
     gpu_train_transform, gpu_eval_transform = transforms
@@ -619,8 +695,16 @@ def run_training_pipeline(
 
     # 5. Training Loop Utama
     try:
+        arch_name = str(CONFIG.get("arch", "hybrid_dwt_glmamba_unet")).lower()
+        is_fs = bool(CONFIG.get("from_scratch", False)) or arch_name == "gl_mamba_unet"
+        if arch_name == "gl_mamba_unet":
+            run_title = "GL-Mamba UNet (From Scratch)"
+        elif is_fs:
+            run_title = "Hybrid DWT GL-Mamba UNet (All From Scratch)"
+        else:
+            run_title = "Hybrid DWT GL-Mamba UNet"
         print(
-            "🔥 Memulai Pelatihan Aktif Segmentasi Hybrid DWT GL-Mamba UNet (2-Channel)..."
+            f"🔥 Memulai Pelatihan Aktif Segmentasi {run_title} (2-Channel)..."
         )
         for epoch in range(start_epoch, CONFIG["max_epochs"] + 1):
             train_loss, train_dsc = train_one_epoch(
@@ -649,7 +733,12 @@ def run_training_pipeline(
 
             scheduler.step()
 
-            val_metrics, _ = logger.compute_metrics(*val_eval, compute_hd95=False)
+            val_labels_attr = getattr(val_loader.dataset, "labels", None)
+            val_metrics, _ = logger.compute_metrics(
+                *val_eval,
+                y_true_labels=val_labels_attr,
+                compute_hd95=False,
+            )
             g_metrics = val_metrics["global_metrics"]
 
             val_dsc = g_metrics["mean_lesion_dsc"]
@@ -812,5 +901,7 @@ def run_training_pipeline(
         val_loader=val_loader,
         test_loader=test_loader,
         gpu_eval_transform=gpu_eval_transform,
+        amp_dtype=amp_dtype,
         evaluate_fn=evaluate,
+        pixel_spacings=pixel_spacings,
     )

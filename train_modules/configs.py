@@ -7,7 +7,7 @@ CONFIG = {
     # --------------------------------------------------------------------------
     # 1. Eksperimen & System Config
     # --------------------------------------------------------------------------
-    "experiment_code": "mock-run-seg-1",
+    "experiment_code": "mock-run-gl-mamba",
     "split_config": "split_80_10_10",
     "seed": 42,
     "num_classes": 2,
@@ -16,12 +16,14 @@ CONFIG = {
     "batch_size": 16,
     "eval_batch_size": 16,
     "accumulation_steps": 4,
-    "num_workers": 4,
+    "num_workers": 0,
     "img_size": 224,
     "aug_trial": "trial3",  # 'trial1', 'trial2', 'trial3', atau 'trial4'
     # --------------------------------------------------------------------------
     # 2. Saklar Model & Fine-Tuning Stage 2
     # --------------------------------------------------------------------------
+    "arch": "gl_mamba_unet",  # 'hybrid_dwt_glmamba_unet' atau 'gl_mamba_unet'
+    "from_scratch": True,  # True -> tanpa bobot pretrained & 1 uniform base_lr group
     "finetune_strategy": "peft",  # Opsi 4 strategi: 'full', 'selective', 'peft', 'frozen'
     "encoder_lr_ratio": 0.2,  # Rasio LR untuk backbone pretrained DWT (misal 0.1x dari Effective LR)
     "min_lesion_pixels": 10,  # Threshold piksel lesi minimum untuk klasifikasi slice 3-kelas
@@ -120,6 +122,19 @@ def parse_args():
         help="Skema matriks augmentasi (Trial 1 = legacy, Trial 2-5 = fixed)",
     )
 
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default=CONFIG["arch"],
+        choices=["hybrid_dwt_glmamba_unet", "gl_mamba_unet"],
+        help="Pilihan arsitektur segmentasi: hybrid_dwt_glmamba_unet atau gl_mamba_unet",
+    )
+    parser.add_argument(
+        "--from_scratch",
+        action=argparse.BooleanOptionalAction,
+        default=CONFIG["from_scratch"],
+        help="Latih seluruh parameter dari acak (tanpa bobot pretrained DWT & 1 group base_lr seragam)",
+    )
     parser.add_argument(
         "--finetune_strategy",
         type=str,
