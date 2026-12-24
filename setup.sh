@@ -21,7 +21,7 @@ mkdir -p weights
 
 if [ ! -f "data/dataset_seg_2ch_224x224_nocrop_ratio_0_5.npz" ]; then
     echo "Downloading dataset Turkey 1-Channel 224x224 Segmentation Without Crop Ratio 0.5!"
-    gdown 1RjgJUFsN-MD44_wNqOmmbRyHWwdjcBCJ -O data/dataset_seg_2ch_224x224_nocrop_ratio_0_5.npz
+    gdown 18_zyvhT_AKGAVPjcUjhWt2_LLJmNOOja -O data/dataset_seg_2ch_224x224_nocrop_ratio_0_5.npz
 else
     echo "✅ Dataset Turkey 1-Channel 224x224 Segmentation Without Crop Ratio 0.5 sudah ada, melewati proses unduh."
 fi
