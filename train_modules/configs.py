@@ -114,6 +114,7 @@ CONFIG = {
     # --------------------------------------------------------------------------
     "loss_type": "tversky+ce",  # 'dice+ce', 'tversky+ce', 'tversky+focal', 'dice+gsl', 'tversky+gsl'
     "is_generalized": True,
+    "is_piecewise": False,  # Toggle piecewise masking channel/slice kosong (default False = pertahankan ablasi lama)
     "use_class_weights": False,  # Pembobotan kelas piksel statis
     "weight_mode": "median",  # Pilihan: ['dbce', 'cdw', 'raw', 'median', 'cui_cb']
     "weight_beta": 0.9999,  # Effective Number of Samples (Cui et al., 2019)
@@ -473,6 +474,12 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Gunakan Generalized Dice/Tversky Loss berbasis volume",
+    )
+    parser.add_argument(
+        "--is_piecewise",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Aktifkan skema piecewise (masking channel/slice kosong) pada Generalized Dice/Tversky Loss",
     )
     parser.add_argument(
         "--weight_mode",

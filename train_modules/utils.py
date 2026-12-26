@@ -107,6 +107,10 @@ def sanitize_loss_hparams(config: dict) -> dict:
     if not has_focal:
         clean_cfg.pop("focal_gamma", None)
 
+    has_region_loss = any(c in ["dice", "tversky"] for c in components)
+    if not (has_region_loss and clean_cfg.get("is_generalized", False)):
+        clean_cfg.pop("is_piecewise", None)
+
     return clean_cfg
 
 

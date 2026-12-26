@@ -152,6 +152,31 @@ def _align_shapes(logits: torch.Tensor, targets: torch.Tensor):
     return logits.float(), targets.float()
 
 
+def _masked_generalized_weights(
+    volumes: torch.Tensor, smooth: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Hitung bobot inverse-squared volume hanya untuk channel berlesi (volumes > 0)."""
+    has_channel_lesion = volumes > 0
+    raw_weights = torch.where(
+        has_channel_lesion,
+        1.0 / (volumes**2 + smooth),
+        torch.zeros_like(volumes),
+    )
+    weight_sum = torch.sum(raw_weights, dim=-1, keepdim=True)
+    has_lesion = has_channel_lesion.any(dim=-1)
+
+    # Normalisasi eksak tanpa + smooth agar bobot tidak menyusut 3.6x-346x saat V besar
+    safe_weight_sum = torch.where(
+        weight_sum > 0, weight_sum, torch.ones_like(weight_sum)
+    )
+    weights = torch.where(
+        has_lesion.unsqueeze(-1),
+        raw_weights / safe_weight_sum,
+        torch.zeros_like(raw_weights),
+    )
+    return weights, has_lesion
+
+
 class DiceLoss(nn.Module):
     """Multi-Channel Binary Soft Dice Loss (Global Batch-Wise Accumulation)."""
 
@@ -160,11 +185,13 @@ class DiceLoss(nn.Module):
         smooth: float = 1e-5,
         is_generalized: bool = False,
         include_background: bool = True,
+        is_piecewise: bool = False,
     ):
         super().__init__()
         self.smooth = smooth
         self.is_generalized = is_generalized
         self.include_background = include_background
+        self.is_piecewise = is_piecewise
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits, targets = _align_shapes(logits, targets)
@@ -179,15 +206,32 @@ class DiceLoss(nn.Module):
             )
             intersection = torch.sum(probs_flat * targets_flat, dim=-1)
             cardinality = torch.sum(probs_flat + targets_flat, dim=-1)
-
             volumes = torch.sum(targets_flat, dim=-1)
-            weights = 1.0 / (volumes**2 + self.smooth)
-            weights = weights / (torch.sum(weights, dim=-1, keepdim=True) + self.smooth)
 
-            num = 2.0 * torch.sum(weights * intersection, dim=-1) + self.smooth
-            den = torch.sum(weights * cardinality, dim=-1) + self.smooth
-            dice_score = num / den
-            return torch.mean(1.0 - dice_score)
+            if self.is_piecewise:
+                weights, has_lesion = _masked_generalized_weights(
+                    volumes, self.smooth
+                )
+                if not has_lesion.any():
+                    return probs.sum() * 0.0
+
+                w_pos = weights[has_lesion]
+                inter_pos = intersection[has_lesion]
+                card_pos = cardinality[has_lesion]
+                num = 2.0 * torch.sum(w_pos * inter_pos, dim=-1) + self.smooth
+                den = torch.sum(w_pos * card_pos, dim=-1) + self.smooth
+                dice_score = num / den
+                return torch.mean(1.0 - dice_score)
+            else:
+                weights = 1.0 / (volumes**2 + self.smooth)
+                weights = weights / (
+                    torch.sum(weights, dim=-1, keepdim=True) + self.smooth
+                )
+
+                num = 2.0 * torch.sum(weights * intersection, dim=-1) + self.smooth
+                den = torch.sum(weights * cardinality, dim=-1) + self.smooth
+                dice_score = num / den
+                return torch.mean(1.0 - dice_score)
         else:
             # 🌟 Standar Global Batch-Wise Sum (Sangat Stabil untuk Imbalance)
             intersection = torch.sum(probs * targets, dim=(0, 2, 3))
@@ -200,14 +244,22 @@ class DiceLoss(nn.Module):
 
 
 class TverskyLoss(nn.Module):
-    def __init__(self, alpha: float = 0.3, beta: float = 0.7, smooth: float = 1e-5,
-        is_generalized: bool = False, include_background: bool = True):
+    def __init__(
+        self,
+        alpha: float = 0.3,
+        beta: float = 0.7,
+        smooth: float = 1e-5,
+        is_generalized: bool = False,
+        include_background: bool = True,
+        is_piecewise: bool = False,
+    ):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
         self.smooth = smooth
         self.is_generalized = is_generalized
         self.include_background = include_background
+        self.is_piecewise = is_piecewise
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits, targets = _align_shapes(logits, targets)
@@ -215,25 +267,59 @@ class TverskyLoss(nn.Module):
 
         if self.is_generalized:
             probs_flat = probs.contiguous().view(probs.size(0), probs.size(1), -1)
-            targets_flat = targets.contiguous().view(targets.size(0), targets.size(1), -1)
+            targets_flat = targets.contiguous().view(
+                targets.size(0), targets.size(1), -1
+            )
             tp = torch.sum(probs_flat * targets_flat, dim=-1)
             fp = torch.sum(probs_flat * (1.0 - targets_flat), dim=-1)
             fn = torch.sum((1.0 - probs_flat) * targets_flat, dim=-1)
-
             volumes = torch.sum(targets_flat, dim=-1)
-            weights = 1.0 / (volumes**2 + self.smooth)
-            weights = weights / (torch.sum(weights, dim=-1, keepdim=True) + self.smooth)
 
-            num = torch.sum(weights * tp, dim=-1) + self.smooth
-            den = (torch.sum(weights * (tp + self.alpha * fp + self.beta * fn), dim=-1) + self.smooth)
-            tversky_score = num / den
-            return torch.mean(1.0 - tversky_score)
+            if self.is_piecewise:
+                weights, has_lesion = _masked_generalized_weights(
+                    volumes, self.smooth
+                )
+                if not has_lesion.any():
+                    return probs.sum() * 0.0
+
+                w_pos = weights[has_lesion]
+                tp_pos = tp[has_lesion]
+                fp_pos = fp[has_lesion]
+                fn_pos = fn[has_lesion]
+                num = torch.sum(w_pos * tp_pos, dim=-1) + self.smooth
+                den = (
+                    torch.sum(
+                        w_pos
+                        * (tp_pos + self.alpha * fp_pos + self.beta * fn_pos),
+                        dim=-1,
+                    )
+                    + self.smooth
+                )
+                tversky_score = num / den
+                return torch.mean(1.0 - tversky_score)
+            else:
+                weights = 1.0 / (volumes**2 + self.smooth)
+                weights = weights / (
+                    torch.sum(weights, dim=-1, keepdim=True) + self.smooth
+                )
+
+                num = torch.sum(weights * tp, dim=-1) + self.smooth
+                den = (
+                    torch.sum(
+                        weights * (tp + self.alpha * fp + self.beta * fn), dim=-1
+                    )
+                    + self.smooth
+                )
+                tversky_score = num / den
+                return torch.mean(1.0 - tversky_score)
         else:
             tp = torch.sum(probs * targets, dim=(0, 2, 3))
             fp = torch.sum(probs * (1.0 - targets), dim=(0, 2, 3))
             fn = torch.sum((1.0 - probs) * targets, dim=(0, 2, 3))
 
-            tversky_score = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
+            tversky_score = (tp + self.smooth) / (
+                tp + self.alpha * fp + self.beta * fn + self.smooth
+            )
             return torch.mean(1.0 - tversky_score)
 
 
@@ -351,6 +437,7 @@ def build_loss_criterion(
     """Factory Function untuk membangun Loss Function berbasis CONFIG."""
     loss_type_raw = config.get("loss_type", "dice+ce").lower()
     is_generalized = config.get("is_generalized", False)
+    is_piecewise = bool(config.get("is_piecewise", False))
 
     w_a = config.get("compound_weight_a", 1.0)
     w_b = config.get("compound_weight_b", 1.0)
@@ -375,12 +462,16 @@ def build_loss_criterion(
 
     def _instantiate_single_loss(name: str) -> nn.Module:
         if name in ["dice"]:
-            return DiceLoss(is_generalized=is_generalized)
+            return DiceLoss(
+                is_generalized=is_generalized,
+                is_piecewise=is_piecewise,
+            )
         elif name in ["tversky"]:
             return TverskyLoss(
                 alpha=tversky_alpha,
                 beta=tversky_beta,
                 is_generalized=is_generalized,
+                is_piecewise=is_piecewise,
             )
         elif name in ["ce"]:
             class CustomBCELoss(nn.Module):
@@ -409,8 +500,9 @@ def build_loss_criterion(
     if len(components) == 1:
         single_name = components[0]
         loss_obj = _instantiate_single_loss(single_name)
+        pw_str = f" | Piecewise={is_piecewise}" if is_generalized else ""
         gen_str = (
-            f" | Generalized={is_generalized}"
+            f" | Generalized={is_generalized}{pw_str}"
             if single_name in ["dice", "tversky"]
             else ""
         )
@@ -432,8 +524,9 @@ def build_loss_criterion(
             weight_b=w_b,
         )
 
+        pw_str = f" | Piecewise={is_piecewise}" if is_generalized else ""
         gen_str = (
-            f" | Generalized={is_generalized}"
+            f" | Generalized={is_generalized}{pw_str}"
             if any(x in ["dice", "tversky"] for x in [comp_a, comp_b])
             else ""
         )
