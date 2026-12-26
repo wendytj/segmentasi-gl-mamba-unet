@@ -11,24 +11,38 @@ def safe_atomic_save(obj, path):
 
 
 def sanitize_peft_hparams(config: dict) -> dict:
-    """Membersihkan parameter PEFT/DWT yang tidak relevan agar JSON log tetap rapi."""
+    """Membersihkan parameter PEFT/DWT/GL yang tidak relevan agar JSON log tetap rapi."""
     clean_cfg = config.copy()
     arch = str(clean_cfg.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-    from_scratch = bool(clean_cfg.get("from_scratch", False)) or arch == "gl_mamba_unet"
-    method = str(clean_cfg.get("peft_method", "full")).lower()
+    dwt_strat = str(
+        clean_cfg.get("dwt_finetune_strategy", clean_cfg.get("finetune_strategy", "peft"))
+    ).lower()
+    gl_strat = str(clean_cfg.get("gl_finetune_strategy", "scratch")).lower()
+    from_scratch = (
+        bool(clean_cfg.get("from_scratch", False))
+        or arch == "gl_mamba_unet"
+        or (dwt_strat == "scratch" and gl_strat == "scratch")
+    )
+    has_peft_branch = (not from_scratch) and (dwt_strat == "peft" or gl_strat == "peft")
+    method = str(clean_cfg.get("peft_method", "none")).lower() if has_peft_branch else "none"
 
     if from_scratch:
         clean_cfg["from_scratch"] = True
         clean_cfg["finetune_strategy"] = "full"
         clean_cfg["peft_method"] = "none"
         clean_cfg["pretrained_path"] = None
+        clean_cfg["dwt_pretrained_path"] = None
+        clean_cfg["gl_pretrained_path"] = None
         clean_cfg["encoder_lr_ratio"] = 1.0
         clean_cfg.pop("lr_conv_ratio", None)
-        method = "none"
+        clean_cfg.pop("unfreeze_final_proj", None)
 
     if arch == "gl_mamba_unet":
         for key in [
             "pretrained_path",
+            "dwt_pretrained_path",
+            "gl_pretrained_path",
+            "dwt_finetune_strategy",
             "embed_dim",
             "depth",
             "se_reduction",
@@ -37,12 +51,22 @@ def sanitize_peft_hparams(config: dict) -> dict:
             "proj_dim",
             "encoder_lr_ratio",
             "lr_conv_ratio",
+            "unfreeze_final_proj",
         ]:
             clean_cfg.pop(key, None)
+    else:
+        if dwt_strat == "scratch":
+            clean_cfg["dwt_pretrained_path"] = None
+            clean_cfg["pretrained_path"] = None
+        if gl_strat == "scratch":
+            clean_cfg["gl_pretrained_path"] = None
+            clean_cfg.pop("gl_target_modules", None)
+            clean_cfg.pop("unfreeze_final_proj", None)
+        elif gl_strat != "peft":
+            clean_cfg.pop("gl_target_modules", None)
 
-    if method in ["full", "none"]:
+    if not has_peft_branch or method in ["full", "none"]:
         clean_cfg["peft_method"] = "none" if from_scratch else "full"
-        # 🌟 Hapus seluruh parameter spesifik PEFT (termasuk target_modules)
         for key in [
             "lora_r",
             "lora_alpha",
@@ -50,23 +74,23 @@ def sanitize_peft_hparams(config: dict) -> dict:
             "prodial_r_eps",
             "prodial_r_b",
             "target_modules",
-            "lr_conv_ratio",
+            "gl_target_modules",
+            "use_colora_for_conv",
+            "adaptive_prodial",
         ]:
             clean_cfg.pop(key, None)
-
+        if from_scratch:
+            clean_cfg.pop("lr_conv_ratio", None)
     elif method in ["lora", "dora"]:
-        # Hapus parameter spesifik ProDiAL
         clean_cfg.pop("prodial_r_eps", None)
         clean_cfg.pop("prodial_r_b", None)
-
+        clean_cfg.pop("adaptive_prodial", None)
     elif method == "prodial":
-        # Hapus parameter spesifik LoRA/DoRA (Tetap simpan lora_dropout jika dipakai oleh ProDiAL)
         clean_cfg.pop("lora_r", None)
         clean_cfg.pop("lora_alpha", None)
         clean_cfg.pop("lora_dropout", None)
 
     return clean_cfg
-
 
 def sanitize_loss_hparams(config: dict) -> dict:
     clean_cfg = config.copy()

@@ -1,12 +1,27 @@
 from architectures.HybridDWTGLMambaUNet import HybridDWTGLMambaUNet
-from fine_tuning.peft_wrapper import apply_peft, get_dora_magnitude_params
+from fine_tuning.peft_wrapper import (
+    DWT_CONV_TARGET_MODULES,
+    GL_CONV_TARGET_MODULES,
+    apply_peft,
+    apply_peft_to_gl_branch,
+    get_dora_magnitude_params,
+)
+
+
+def _count_module_params(modules):
+    trainable = sum(
+        p.numel() for m in modules for p in m.parameters() if p.requires_grad
+    )
+    total = sum(p.numel() for m in modules for p in m.parameters())
+    return trainable, total
 
 
 def configure_hybrid_fine_tuning(model, config):
     arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-    from_scratch = bool(config.get("from_scratch", False)) or arch == "gl_mamba_unet"
 
+    # --------------------------------------------------------------------------
     # Jalur khusus GL-Mamba UNet murni (tanpa dwt_encoder)
+    # --------------------------------------------------------------------------
     if arch == "gl_mamba_unet" or not hasattr(model, "dwt_encoder"):
         for param in model.parameters():
             param.requires_grad = True
@@ -20,103 +35,184 @@ def configure_hybrid_fine_tuning(model, config):
         )
         return model, []
 
-    strategy = "full" if from_scratch else config["finetune_strategy"].lower()
-    peft_method = "none" if from_scratch else config.get("peft_method", "none").lower()
+    from_scratch = bool(config.get("from_scratch", False))
+    dwt_strategy = (
+        "scratch"
+        if from_scratch
+        else str(
+            config.get("dwt_finetune_strategy", config.get("finetune_strategy", "peft"))
+        ).lower()
+    )
+    gl_strategy = (
+        "scratch"
+        if from_scratch
+        else str(config.get("gl_finetune_strategy", "scratch")).lower()
+    )
+    peft_method = (
+        "none"
+        if (dwt_strategy != "peft" and gl_strategy != "peft")
+        else str(config.get("peft_method", "prodial")).lower()
+    )
+    use_colora = bool(config.get("use_colora_for_conv", True))
+    adaptive_prodial = bool(config.get("adaptive_prodial", True))
+    unfreeze_final_proj = bool(config.get("unfreeze_final_proj", True))
+    active_r = (
+        config["prodial_r_eps"] if peft_method == "prodial" else config["lora_r"]
+    )
+    preset_tag = str(config.get("ablation_preset", "custom")).upper()
 
-    mode_tag = "ALL FROM SCRATCH" if from_scratch else strategy.upper()
     print(
-        "\n[Fine-Tuning Strategy] Mengaplikasikan Strategi pada DWT",
-        f" Encoder: [{mode_tag}]",
+        f"\n[Ablation Strategy | Preset: {preset_tag}] "
+        f"DWT=[{dwt_strategy.upper()}] | GL=[{gl_strategy.upper()}] | "
+        f"FUSION=[SCRATCH] | PEFT=[{peft_method.upper()}]"
     )
 
-    if strategy == "frozen":
+    # ==========================================================================
+    # 1. KONFIGURASI CABANG DWT ENCODER
+    # ==========================================================================
+    if dwt_strategy == "frozen":
         for param in model.dwt_encoder.parameters():
             param.requires_grad = False
-        print("[DWT Encoder] Seluruh parameter DWT-Mamba DIBEKUKAN (Frozen).")
-    elif strategy == "full":
+        print("  ├─ [DWT Encoder] Seluruh parameter DWT-Mamba DIBEKUKAN (Frozen).")
+    elif dwt_strategy in ("scratch", "full"):
         for param in model.dwt_encoder.parameters():
             param.requires_grad = True
-        print("[DWT Encoder] Seluruh parameter DWT-Mamba DIBUKA (Full Fine-Tuning).")
-    elif strategy == "selective":
+        tag = "FROM SCRATCH" if dwt_strategy == "scratch" else "FULL FINE-TUNING"
+        print(f"  ├─ [DWT Encoder] Seluruh parameter DWT-Mamba DIBUKA ({tag}).")
+    elif dwt_strategy == "selective":
         for param in model.dwt_encoder.parameters():
             param.requires_grad = False
-        # PE dan SpaSESSM frozen
-        active_modules = [model.dwt_encoder.pm_branches, model.dwt_encoder.mb_gsf]
-        for module in active_modules:
+        for module in (model.dwt_encoder.pm_branches, model.dwt_encoder.mb_gsf):
             for param in module.parameters():
                 param.requires_grad = True
-        print("[DWT Encoder] Fine-tuning Selektif aktif pada (pm_branches, mb_gsf).")
-    elif strategy == "peft":
+        print("  ├─ [DWT Encoder] Fine-tuning Selektif aktif pada (pm_branches, mb_gsf).")
+    elif dwt_strategy == "peft":
         for param in model.dwt_encoder.parameters():
             param.requires_grad = False
-
-        active_r = (config["prodial_r_eps"] if peft_method == "prodial" else config["lora_r"])
-
-        model.dwt_encoder = apply_peft(model.dwt_encoder, method=peft_method, r=active_r,
-            alpha=config["lora_alpha"], dropout=config["lora_dropout"], r_b=config["prodial_r_b"],
-            target_modules=config.get("target_modules", None),
+        model.dwt_encoder = apply_peft(
+            model.dwt_encoder,
+            method=peft_method,
+            r=active_r,
+            alpha=config["lora_alpha"],
+            dropout=config["lora_dropout"],
+            r_b=config["prodial_r_b"],
+            target_modules=config.get("target_modules"),
+            use_colora_for_conv=use_colora,
+            conv_target_modules=DWT_CONV_TARGET_MODULES,
+            name_prefix="dwt_encoder",
+            adaptive_prodial=adaptive_prodial,
         )
-        print("[DWT Encoder] Dual-Track PEFT aktif: PRODIAL (Linear) & CoLoRA (Conv2d).")
+        print(
+            f"  ├─ [DWT Encoder] Dual-Track PEFT aktif: {peft_method.upper()} (Linear)"
+            f" + {'CoLoRA (Conv2d)' if use_colora else 'Frozen Conv2d'}."
+        )
     else:
-        raise ValueError(f"Strategy fine-tuning tidak dikenal: {strategy}")
+        raise ValueError(f"dwt_finetune_strategy tidak dikenal: {dwt_strategy}")
 
-    # 2. EKSTRAKSI DORA MAGNITUDE PARAMS (KHUSUS DORA)
+    # ==========================================================================
+    # 2. KONFIGURASI CABANG GL-MAMBA UNET
+    # ==========================================================================
+    gl_modules = [
+        getattr(model, name)
+        for name in HybridDWTGLMambaUNet.GL_MODULE_NAMES
+        if hasattr(model, name)
+    ]
+
+    if gl_strategy == "frozen":
+        for m in gl_modules:
+            for param in m.parameters():
+                param.requires_grad = False
+        print("  ├─ [GL-Mamba UNet] Seluruh parameter GL-Mamba UNet DIBEKUKAN (Frozen).")
+    elif gl_strategy in ("scratch", "full"):
+        for m in gl_modules:
+            for param in m.parameters():
+                param.requires_grad = True
+        tag = "FROM SCRATCH" if gl_strategy == "scratch" else "FULL FINE-TUNING"
+        print(f"  ├─ [GL-Mamba UNet] Seluruh parameter GL-Mamba UNet DIBUKA ({tag}).")
+    elif gl_strategy == "peft":
+        model = apply_peft_to_gl_branch(
+            model=model,
+            gl_module_names=HybridDWTGLMambaUNet.GL_MODULE_NAMES,
+            method=peft_method,
+            r=active_r,
+            alpha=config["lora_alpha"],
+            dropout=config["lora_dropout"],
+            r_b=config["prodial_r_b"],
+            linear_target_modules=config.get(
+                "gl_target_modules", config.get("target_modules")
+            ),
+            conv_target_modules=GL_CONV_TARGET_MODULES,
+            use_colora_for_conv=use_colora,
+            unfreeze_final_proj=unfreeze_final_proj,
+            adaptive_prodial=adaptive_prodial,
+        )
+        head_note = "final_proj=UNFROZEN" if unfreeze_final_proj else "final_proj=FROZEN/PEFT"
+        print(
+            f"  ├─ [GL-Mamba UNet] Dual-Track PEFT aktif: {peft_method.upper()} (Linear)"
+            f" + {'CoLoRA (Conv2d)' if use_colora else 'Frozen Conv2d'} ({head_note})."
+        )
+    else:
+        raise ValueError(f"gl_finetune_strategy tidak dikenal: {gl_strategy}")
+
+    # ==========================================================================
+    # 3. KONFIGURASI FUSION BRIDGE (SELALU FROM SCRATCH)
+    # ==========================================================================
+    fusion_modules = [
+        getattr(model, name)
+        for name in HybridDWTGLMambaUNet.FUSION_MODULE_NAMES
+        if hasattr(model, name)
+    ]
+    for m in fusion_modules:
+        for param in m.parameters():
+            param.requires_grad = True
+    print("  └─ [Fusion Bridge] fuse_sk1..3 selalu AKTIF (FROM SCRATCH - 100.00%).")
+
+    # ==========================================================================
+    # 4. EKSTRAKSI DORA MAGNITUDE PARAMS (KHUSUS DORA)
+    # ==========================================================================
     dora_magnitude_params = (
         get_dora_magnitude_params(model)
-        if peft_method == "dora" and strategy == "peft"
+        if peft_method == "dora" and (dwt_strategy == "peft" or gl_strategy == "peft")
         else []
     )
 
-    # 3. REKAPITULASI PRESISI PARAMETER
-    dwt_trainable = sum(
-        p.numel() for p in model.dwt_encoder.parameters() if p.requires_grad
-    )
-    dwt_total = sum(p.numel() for p in model.dwt_encoder.parameters())
-
-    scratch_modules = [
-        model.stem,
-        model.enc1,
-        model.down1,
-        model.enc2,
-        model.down2,
-        model.enc3,
-        model.down3,
-        model.fuse_sk1,
-        model.fuse_sk2,
-        model.fuse_sk3,
-        model.bottleneck,
-        model.up3,
-        model.dec3,
-        model.up2,
-        model.dec2,
-        model.up1,
-        model.dec1,
-        model.final_proj,
+    # ==========================================================================
+    # 5. REKAPITULASI PRESISI PARAMETER PER CABANG
+    # ==========================================================================
+    # Refresh gl_modules setelah kemungkinan wrapping PEFT
+    gl_modules = [
+        getattr(model, name)
+        for name in HybridDWTGLMambaUNet.GL_MODULE_NAMES
+        if hasattr(model, name)
     ]
-    scratch_trainable = sum(
-        p.numel() for m in scratch_modules for p in m.parameters() if p.requires_grad
-    )
-    scratch_total = sum(p.numel() for m in scratch_modules for p in m.parameters())
+    dwt_trainable, dwt_total = _count_module_params([model.dwt_encoder])
+    gl_trainable, gl_total = _count_module_params(gl_modules)
+    fuse_trainable, fuse_total = _count_module_params(fusion_modules)
 
     total_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
 
-    pct_dwt = (dwt_trainable / dwt_total * 100) if dwt_total > 0 else 0.0
-    pct_model = (total_trainable / total_params * 100) if total_params > 0 else 0.0
+    pct_dwt = (dwt_trainable / dwt_total * 100.0) if dwt_total > 0 else 0.0
+    pct_gl = (gl_trainable / gl_total * 100.0) if gl_total > 0 else 0.0
+    pct_fuse = (fuse_trainable / fuse_total * 100.0) if fuse_total > 0 else 0.0
+    pct_model = (total_trainable / total_params * 100.0) if total_params > 0 else 0.0
 
-    dwt_label = "DWT Encoder (From Scratch)" if from_scratch else "DWT Encoder (Pretrained)"
     print(" 📊 [Parameter Breakdown Summary]")
     print(
-        f"  ├─ {dwt_label:<24s} : {dwt_trainable:>10,} / {dwt_total:>10,}"
-        f" params trainable ({pct_dwt:.2f}%)"
+        f"  ├─ DWT Encoder   [{dwt_strategy.upper():<9s}] : {dwt_trainable:>10,} / {dwt_total:>10,}"
+        f" params trainable ({pct_dwt:6.2f}%)"
     )
     print(
-        f"  ├─ Scratch Modules (GL+UNet): {scratch_trainable:>10,} /"
-        f" {scratch_total:>10,} params trainable (100.00%)"
+        f"  ├─ GL-Mamba UNet [{gl_strategy.upper():<9s}] : {gl_trainable:>10,} / {gl_total:>10,}"
+        f" params trainable ({pct_gl:6.2f}%)"
     )
     print(
-        f"  └─ TOTAL MODEL STAGE 2      : {total_trainable:>10,} /"
-        f" {total_params:>10,} params trainable ({pct_model:.2f}%)\n"
+        f"  ├─ Fusion Bridge [{'SCRATCH':<9s}] : {fuse_trainable:>10,} / {fuse_total:>10,}"
+        f" params trainable ({pct_fuse:6.2f}%)"
+    )
+    print(
+        f"  └─ TOTAL HYBRID MODEL        : {total_trainable:>10,} / {total_params:>10,}"
+        f" params trainable ({pct_model:6.2f}%)\n"
     )
 
     return model, dora_magnitude_params

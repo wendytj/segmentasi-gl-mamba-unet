@@ -12,6 +12,26 @@ from architectures.DWTMamba import DWTMamba
 from architectures.GLMambaUNet import DownSample, GLMBlock, Stem, UpSample
 
 class HybridDWTGLMambaUNet(nn.Module):
+    DWT_MODULE_NAMES = ("dwt_encoder",)
+    GL_MODULE_NAMES = (
+        "stem",
+        "enc1",
+        "down1",
+        "enc2",
+        "down2",
+        "enc3",
+        "down3",
+        "bottleneck",
+        "up3",
+        "dec3",
+        "up2",
+        "dec2",
+        "up1",
+        "dec1",
+        "final_proj",
+    )
+    FUSION_MODULE_NAMES = ("fuse_sk1", "fuse_sk2", "fuse_sk3")
+
     def __init__(self, in_channels=1, num_classes=3, feature_dims=[32, 64, 128, 256],
         dwt_embed_dim=256, d_state=16, d_conv=4, expand=2):
         super().__init__()
@@ -105,6 +125,58 @@ class HybridDWTGLMambaUNet(nn.Module):
             )
         else:
             print(f"Pretrained path tidak ditemukan: {pretrained_path}")
+
+    def load_gl_pretrained(self, pretrained_path, load_final_proj=True):
+        """
+        Memuat bobot pretrained cabang GL-Mamba UNet (mis. weights/gl_best.pth)
+        secara presisi tanpa menyentuh dwt_encoder maupun fuse_sk1..3.
+        """
+        if not pretrained_path or not os.path.exists(pretrained_path):
+            raise FileNotFoundError(
+                f"Pretrained GL-Mamba UNet tidak ditemukan: {pretrained_path}"
+            )
+
+        print(f"Memuat pretrained weights GL-Mamba UNet dari: {pretrained_path}")
+        checkpoint = torch.load(pretrained_path, map_location="cpu")
+
+        if isinstance(checkpoint, dict) and "model_state" in checkpoint:
+            raw_state_dict = checkpoint["model_state"]
+        elif isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+            raw_state_dict = checkpoint["state_dict"]
+        else:
+            raw_state_dict = checkpoint
+
+        allowed_roots = set(self.GL_MODULE_NAMES)
+        if not load_final_proj:
+            allowed_roots.discard("final_proj")
+
+        model_sd = self.state_dict()
+        clean_state_dict = {}
+        skipped_shape = []
+
+        for k, v in raw_state_dict.items():
+            k_clean = k.replace("module.", "")
+            root_name = k_clean.split(".")[0]
+            if root_name not in allowed_roots:
+                continue
+            if k_clean in model_sd and model_sd[k_clean].shape != v.shape:
+                skipped_shape.append((k_clean, tuple(v.shape), tuple(model_sd[k_clean].shape)))
+                continue
+            clean_state_dict[k_clean] = v
+
+        missing_keys, unexpected_keys = self.load_state_dict(
+            clean_state_dict, strict=False
+        )
+        gl_missing = [k for k in missing_keys if k.split(".")[0] in allowed_roots]
+
+        print(
+            f"  - Berhasil memuat {len(clean_state_dict)} tensor GL-Mamba UNet! "
+            f"GL Missing: {len(gl_missing)} | Unexpected: {len(unexpected_keys)}"
+        )
+        if skipped_shape:
+            print(f"  ⚠️ Skipped karena beda shape: {skipped_shape}")
+        if gl_missing:
+            print(f"  ⚠️ GL Missing keys (sample): {gl_missing[:5]}")
 
     def forward(self, x):
         subbands = self.dwt_encoder.dwt(x)

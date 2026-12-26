@@ -26,37 +26,24 @@ from loggers.experiment_logger import ExperimentLogger
 
 # Import Modul Pipeline Internal
 from train_modules.builder import configure_hybrid_fine_tuning
-from train_modules.configs import CONFIG, parse_args
+from train_modules.configs import CONFIG, parse_args, resolve_ablation_config
 from train_modules.pipeline import run_training_pipeline
-from train_modules.utils import extract_pixel_spacings, run_mock_test, sanitize_all_hparams
+from train_modules.utils import (
+    extract_pixel_spacings,
+    run_mock_test,
+    sanitize_all_hparams,
+)
 
 
 def main():
     args = parse_args()
 
-    # Override Config dari Argparse CLI
-    for key, value in vars(args).items():
-        if value is not None:
-            CONFIG[key] = value
-
-    if args.target_modules:
-        CONFIG["target_modules"] = args.target_modules
+    # Resolusi Preset Ablasi & Override CLI (Backward-Compatible)
+    resolve_ablation_config(CONFIG, cli_args=args)
 
     if "3channel" in CONFIG["npz_path"] and CONFIG["in_channels"] == 1:
         CONFIG["in_channels"] = 3
         print("💡 Auto-detected 3-channel dataset! Mengubah in_channels=3.")
-
-    arch = str(CONFIG.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-    CONFIG["arch"] = arch
-    if arch == "gl_mamba_unet":
-        CONFIG["from_scratch"] = True
-
-    if CONFIG.get("from_scratch", False):
-        CONFIG["finetune_strategy"] = "full"
-        CONFIG["peft_method"] = "none"
-        CONFIG["encoder_lr_ratio"] = 1.0
-        CONFIG["lr_conv_ratio"] = 1.0
-        CONFIG["pretrained_path"] = None
 
     # Hitung Effective LR berdasarkan Batch Size
     effective_bs = CONFIG["batch_size"] * CONFIG["accumulation_steps"]
@@ -71,13 +58,15 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"🚀 Memulai Eksekusi pada Perangkat: {device}")
     print(
-        f"🧠 Arch: {CONFIG['arch']} | From Scratch: {CONFIG['from_scratch']} | "
-        f"Strategy: {CONFIG['finetune_strategy']} | PEFT: {CONFIG['peft_method']}"
+        f"🧠 Preset: {CONFIG['ablation_preset']} | Arch: {CONFIG['arch']} | "
+        f"DWT: {CONFIG['dwt_finetune_strategy']} | GL: {CONFIG['gl_finetune_strategy']} | "
+        f"PEFT: {CONFIG['peft_method']}"
     )
     print(
         f"💡 Base LR: {CONFIG['learning_rate']} | Effective LR (Effective Batch Size"
-        f" {effective_bs}): {CONFIG['effective_lr']:.6f} | Encoder LR"
-        f" Ratio: {CONFIG['encoder_lr_ratio']}x"
+        f" {effective_bs}): {CONFIG['effective_lr']:.6f} | PEFT Lin Ratio:"
+        f" {CONFIG['encoder_lr_ratio']}x | PEFT Conv Ratio:"
+        f" {CONFIG['encoder_lr_ratio'] * CONFIG['lr_conv_ratio']:.2f}x"
     )
     print(
         f"⏱️  Epochs: {CONFIG['max_epochs']} | Warmup: {CONFIG['warmup_epochs']} | "
@@ -117,6 +106,7 @@ def main():
 
     class_names = ["Ischemia", "Bleeding"]
 
+    # 2. Inisialisasi Arsitektur & Pemuatan Bobot Pretrained Per-Cabang
     if CONFIG["arch"] == "gl_mamba_unet":
         model = GLMambaUNet(
             in_channels=CONFIG["in_channels"],
@@ -135,14 +125,35 @@ def main():
             d_conv=CONFIG["mamba_d_conv"],
             expand=CONFIG["mamba_expand"],
         ).to(device)
-        if not CONFIG["from_scratch"]:
-            model.load_dwt_pretrained(CONFIG["pretrained_path"])
-        else:
-            print(
-                "🔓 [From Scratch] Melewati load_dwt_pretrained(); "
-                "seluruh parameter diinisialisasi acak."
-            )
 
+        dwt_strat = CONFIG["dwt_finetune_strategy"]
+        gl_strat = CONFIG["gl_finetune_strategy"]
+
+        # Cabang DWT
+        if dwt_strat != "scratch":
+            dwt_ckpt = CONFIG.get("dwt_pretrained_path") or CONFIG.get("pretrained_path")
+            if not dwt_ckpt or not os.path.exists(dwt_ckpt):
+                raise FileNotFoundError(
+                    f"❌ Bobot pretrained DWT tidak ditemukan: {dwt_ckpt}"
+                )
+            model.load_dwt_pretrained(dwt_ckpt)
+        else:
+            print("🔓 [DWT Encoder] Diinisialisasi acak (From Scratch).")
+
+        # Cabang GL-Mamba UNet
+        if gl_strat != "scratch":
+            gl_ckpt = CONFIG.get("gl_pretrained_path")
+            if not gl_ckpt or not os.path.exists(gl_ckpt):
+                raise FileNotFoundError(
+                    f"❌ Bobot pretrained GL-Mamba UNet tidak ditemukan: {gl_ckpt}"
+                )
+            model.load_gl_pretrained(gl_ckpt, load_final_proj=True)
+        else:
+            print("🔓 [GL-Mamba UNet] Diinisialisasi acak (From Scratch).")
+
+        print("🔓 [Fusion Bridge] fuse_sk1..3 diinisialisasi acak (From Scratch).")
+
+    # 3. Konfigurasi Freeze / Dual-Track PEFT Per-Cabang
     model, dora_magnitude_params = configure_hybrid_fine_tuning(model, CONFIG)
     model = model.to(device).to(memory_format=torch.channels_last)
 
@@ -155,11 +166,15 @@ def main():
         hparams=clean_hparams,
     )
 
-    # 6. Sanity Check / Mock Test Forward Pass
+    # 4. Sanity Check / Mock Test Forward Pass
     run_mock_test(model, train_loader, device, gpu_eval_transform)
 
     if args.dry_run:
-        print("💡 Mode --dry_run selesai. Program keluar tanpa melakukan pelatihan.")
+        from train_modules.pipeline import build_optimizer_and_scheduler
+
+        print("🔎 [Dry-Run] Memverifikasi pembentukan Optimizer & Scheduler...")
+        build_optimizer_and_scheduler(model, CONFIG, dora_magnitude_params)
+        print("💡 Mode --dry_run selesai. Model, Optimizer, dan Scheduler terverifikasi!")
         return
 
     gc.collect()
@@ -175,7 +190,7 @@ def main():
         fold_idx=0,
     )
 
-    # 7. Eksekusi Training Pipeline Stage 2
+    # 5. Eksekusi Training Pipeline Stage 2
     run_training_pipeline(
         model=model,
         raw_model=raw_model,

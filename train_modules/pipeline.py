@@ -1,33 +1,97 @@
-from architectures.HybridDWTGLMambaUNet import HybridDWTGLMambaUNet
-from fine_tuning.peft_wrapper import CONV_TARGET_MODULES
+import gc
 import json
 import os
-import gc
 import torch
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+
+from architectures.HybridDWTGLMambaUNet import HybridDWTGLMambaUNet
+from fine_tuning.CoLoRA import CoLoRAConv2d
+from fine_tuning.peft_wrapper import DWT_CONV_TARGET_MODULES, GL_CONV_TARGET_MODULES
 from train_modules.configs import CONFIG
 from train_modules.loss import build_loss_criterion, compute_class_weights
 from train_modules.trainer import evaluate, train_one_epoch
 from train_modules.utils import safe_atomic_save
-from fine_tuning.peft_wrapper import CONV_TARGET_MODULES
+
+
+def _collect_colora_param_ids(module) -> set:
+    """Mengumpulkan id seluruh parameter aktif milik CoLoRAConv2d (depthwise & pointwise)."""
+    ids = set()
+    for m in module.modules():
+        if isinstance(m, CoLoRAConv2d):
+            for p in m.depthwise.parameters():
+                ids.add(id(p))
+            for p in m.pointwise.parameters():
+                ids.add(id(p))
+    return ids
+
+
+def _build_scheduler_option_a(optimizer, base_lr: float, warmup_epochs: int, max_epochs: int):
+    """
+    Opsi A (Scheduler-Identical dengan final-run):
+    LinearLR warmup (0.1x -> 1.0x) + CosineAnnealingLR (eta_min = base_lr * 0.01).
+    """
+    t_max = max(1, int(max_epochs) - int(warmup_epochs))
+    if warmup_epochs <= 0:
+        return CosineAnnealingLR(optimizer, T_max=max(1, int(max_epochs)), eta_min=base_lr * 0.01)
+
+    scheduler_warmup = LinearLR(
+        optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
+    )
+    scheduler_decay = CosineAnnealingLR(
+        optimizer, T_max=t_max, eta_min=base_lr * 0.01
+    )
+    return SequentialLR(
+        optimizer,
+        schedulers=[scheduler_warmup, scheduler_decay],
+        milestones=[warmup_epochs],
+    )
 
 
 def build_optimizer_and_scheduler(
     model, config, dora_magnitude_params=None
 ):
-    """Membentuk AdamW Optimizer: 1 group seragam (base_lr) untuk FS, atau differential LR untuk Hybrid Pretrained/PEFT."""
-    base_lr = config["effective_lr"]
-    encoder_lr_ratio = config["encoder_lr_ratio"]
-    lr_conv_ratio = config["lr_conv_ratio"]
-    weight_decay = config["weight_decay"]
+    """
+    Membentuk AdamW Optimizer & Scheduler (Opsi A):
+    - Mode All From Scratch (GL-FS / Hybrid All-FS): 1 group seragam (base_lr 1.00x).
+    - Mode Hybrid Pretrained/PEFT (DWT-PEFT+GL-FS, DWT-FS+GL-PEFT, Full-PEFT):
+        * Group 1 (1.00x) : Seluruh modul From Scratch (selalu mencakup fuse_sk1..3
+                            + cabang yang bertipe 'scratch').
+        * Group 2 (0.20x) : Adaptor PEFT Linear/SSM (ProDiaL/LoRA/DoRA) + head aktif
+                            (final_proj bila dibuka) pada cabang Pretrained.
+        * Group 3 (0.04x) : Adaptor PEFT Conv2d (CoLoRA) / Conv pretrained pada cabang Pretrained.
+        * Group 4 (0.20x, WD=0.0) : DoRA magnitude vector (khusus metode DoRA).
+    """
+    base_lr = float(config["effective_lr"])
+    encoder_lr_ratio = float(config["encoder_lr_ratio"])
+    lr_conv_ratio = float(config["lr_conv_ratio"])
+    weight_decay = float(config["weight_decay"])
     arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
     from_scratch = bool(config.get("from_scratch", False)) or arch == "gl_mamba_unet"
-    strategy = config.get("finetune_strategy", "peft").lower()
-    peft_method = config.get("peft_method", "none").upper()
+    dwt_strategy = (
+        "scratch"
+        if from_scratch
+        else str(
+            config.get("dwt_finetune_strategy", config.get("finetune_strategy", "peft"))
+        ).lower()
+    )
+    gl_strategy = (
+        "scratch"
+        if from_scratch
+        else str(config.get("gl_finetune_strategy", "scratch")).lower()
+    )
+    peft_method = str(config.get("peft_method", "none")).upper()
+    warmup_epochs = int(config["warmup_epochs"])
+    max_epochs = int(config["max_epochs"])
 
-    # Mode From Scratch (GL-Mamba UNet FS & Hybrid All-FS): 1 Parameter Group Seragam
-    if from_scratch or not hasattr(model, "dwt_encoder"):
+    # ==========================================================================
+    # MODE ALL FROM SCRATCH (1 Uniform Parameter Group)
+    # ==========================================================================
+    if (
+        from_scratch
+        or not hasattr(model, "dwt_encoder")
+        or (dwt_strategy == "scratch" and gl_strategy == "scratch")
+    ):
         all_params = [p for p in model.parameters() if p.requires_grad]
         all_count = sum(p.numel() for p in all_params)
         optimizer_grouped_parameters = [
@@ -48,85 +112,117 @@ def build_optimizer_and_scheduler(
             f" └─ 1. All Parameters (From Scratch)    : {len(all_params):>3d} tensors |"
             f" {all_count:>10,} params | LR: {base_lr:.6f} (1.00x)"
         )
-        warmup_epochs = config["warmup_epochs"]
-        max_epochs = config["max_epochs"]
-        scheduler_warmup = LinearLR(
-            optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
-        )
-        scheduler_decay = CosineAnnealingLR(
-            optimizer, T_max=max_epochs - warmup_epochs, eta_min=base_lr * 0.01
-        )
-        scheduler = SequentialLR(
-            optimizer,
-            schedulers=[scheduler_warmup, scheduler_decay],
-            milestones=[warmup_epochs],
+        scheduler = _build_scheduler_option_a(
+            optimizer, base_lr=base_lr, warmup_epochs=warmup_epochs, max_epochs=max_epochs
         )
         return optimizer, scheduler
 
-    dwt_lr = base_lr * encoder_lr_ratio
-    conv_lr = dwt_lr * lr_conv_ratio
+    # ==========================================================================
+    # MODE DIFFERENTIAL LR (DWT-PEFT+GL-FS | DWT-FS+GL-PEFT | FULL-PEFT)
+    # ==========================================================================
+    peft_linear_lr = base_lr * encoder_lr_ratio
+    peft_conv_lr = peft_linear_lr * lr_conv_ratio
 
-    dora_mag_set = (
-        set(dora_magnitude_params) if dora_magnitude_params is not None else set()
-    )
+    dora_mag_list = list(dora_magnitude_params) if dora_magnitude_params else []
+    dora_mag_ids = {id(p) for p in dora_mag_list}
+    colora_param_ids = _collect_colora_param_ids(model)
 
-    # 1. SELEKSI EKSLUSIF PARAMETER AKTIF DWT ENCODER
-    dwt_conv_params = []
-    dwt_linear_params = []
+    scratch_params = []
+    peft_linear_params = []
+    peft_conv_params = []
+    seen_ids = set(dora_mag_ids)
 
-    for name, param in model.dwt_encoder.named_parameters():
-        if not param.requires_grad or param in dora_mag_set:
+    def _add_unique(bucket, param):
+        pid = id(param)
+        if pid in seen_ids:
+            return
+        seen_ids.add(pid)
+        bucket.append(param)
+
+    # 1. FUSION BRIDGE (SELALU FROM SCRATCH -> 1.00x)
+    scratch_parts = ["Fusion"]
+    for attr_name in HybridDWTGLMambaUNet.FUSION_MODULE_NAMES:
+        if not hasattr(model, attr_name):
             continue
+        for param in getattr(model, attr_name).parameters():
+            if param.requires_grad:
+                _add_unique(scratch_params, param)
 
-        # Jika mengandung keyword Conv, masuk grup Conv (0.02x LR)
-        if any(k in name for k in CONV_TARGET_MODULES):
-            dwt_conv_params.append(param)
-        # Sisanya (Linear, SSM, Norm) masuk grup Linear/SSM (0.1x LR)
-        else:
-            dwt_linear_params.append(param)
+    # 2. CABANG DWT ENCODER
+    peft_branches = []
+    if dwt_strategy == "scratch":
+        scratch_parts.insert(0, "DWT")
+        for param in model.dwt_encoder.parameters():
+            if param.requires_grad:
+                _add_unique(scratch_params, param)
+    elif dwt_strategy != "frozen":
+        peft_branches.append("DWT")
+        for name, param in model.dwt_encoder.named_parameters():
+            if not param.requires_grad or id(param) in dora_mag_ids:
+                continue
+            is_conv = (id(param) in colora_param_ids) or (
+                dwt_strategy != "peft"
+                and any(k in name for k in DWT_CONV_TARGET_MODULES)
+            )
+            if is_conv:
+                _add_unique(peft_conv_params, param)
+            else:
+                _add_unique(peft_linear_params, param)
 
-    # 2. PARAMETER SCRATCH (GL-MAMBA & UNET DECODER)
-    scratch_modules = [
-        model.stem,
-        model.enc1,
-        model.down1,
-        model.enc2,
-        model.down2,
-        model.enc3,
-        model.down3,
-        model.fuse_sk1,
-        model.fuse_sk2,
-        model.fuse_sk3,
-        model.bottleneck,
-        model.up3,
-        model.dec3,
-        model.up2,
-        model.dec2,
-        model.up1,
-        model.dec1,
-        model.final_proj,
-    ]
-    scratch_params = [
-        p for m in scratch_modules for p in m.parameters() if p.requires_grad  # type: ignore
-    ]
+    # 3. CABANG GL-MAMBA UNET
+    if gl_strategy == "scratch":
+        scratch_parts.insert(0, "GL+UNet")
+        for attr_name in HybridDWTGLMambaUNet.GL_MODULE_NAMES:
+            if not hasattr(model, attr_name):
+                continue
+            for param in getattr(model, attr_name).parameters():
+                if param.requires_grad:
+                    _add_unique(scratch_params, param)
+    elif gl_strategy != "frozen":
+        peft_branches.append("GL")
+        for attr_name in HybridDWTGLMambaUNet.GL_MODULE_NAMES:
+            if not hasattr(model, attr_name):
+                continue
+            submod = getattr(model, attr_name)
+            for name, param in submod.named_parameters():
+                if not param.requires_grad or id(param) in dora_mag_ids:
+                    continue
+                full_name = f"{attr_name}.{name}" if name else attr_name
+                if attr_name == "final_proj":
+                    # Jika final_proj dibungkus CoLoRA -> grup Conv (0.04x); jika unfrozen head -> grup Linear/Head (0.20x)
+                    if id(param) in colora_param_ids:
+                        _add_unique(peft_conv_params, param)
+                    else:
+                        _add_unique(peft_linear_params, param)
+                    continue
+                is_conv = (id(param) in colora_param_ids) or (
+                    gl_strategy != "peft"
+                    and any(k in full_name for k in GL_CONV_TARGET_MODULES)
+                )
+                if is_conv:
+                    _add_unique(peft_conv_params, param)
+                else:
+                    _add_unique(peft_linear_params, param)
 
-    # 3. LABELING DINAMIS SETIAP GROUP
-    if strategy == "full":
-        g2_label = "DWT Linear/SSM (Full FT)"
-        g3_label = "DWT Conv2d Modules (Full FT)"
-    elif strategy == "selective":
-        g2_label = "DWT Active Linear/SSM"
-        g3_label = "DWT Active Conv2d Modules"
-    elif strategy == "peft":
-        g2_label = f"DWT PEFT Linear ({peft_method})"
-        g3_label = f"DWT CoLoRA Conv2d ({peft_method})"
-    else:
-        g2_label = "DWT Base Linear (Frozen)"
-        g3_label = "DWT Base Conv2d (Frozen)"
+    # 4. VALIDASI INTEGRITAS: PASTIKAN 100% PARAMETER AKTIF MASUK OPTIMIZER
+    expected_trainable_ids = {
+        id(p) for p in model.parameters() if p.requires_grad
+    }
+    missing_from_opt = expected_trainable_ids - seen_ids
+    if missing_from_opt:
+        missing_names = [
+            n for n, p in model.named_parameters() if id(p) in missing_from_opt
+        ]
+        raise RuntimeError(
+            f"🚨 Terdapat {len(missing_from_opt)} tensor trainable yang tidak masuk optimizer: "
+            f"{missing_names[:5]}"
+        )
 
-    # 4. PEMBENTUKAN PARAMETER GROUPS ADAMW
+    # 5. PEMBENTUKAN PARAMETER GROUPS ADAMW
     optimizer_grouped_parameters = []
     group_summary = []
+    branch_tag = "+".join(peft_branches) if peft_branches else "NONE"
+    scratch_tag = " + ".join(scratch_parts)
 
     # Group 1: Scratch Components (1.00x LR)
     if scratch_params:
@@ -141,7 +237,7 @@ def build_optimizer_and_scheduler(
         )
         group_summary.append(
             (
-                "1. Scratch Modules (GL-Mamba + UNet)",
+                f"1. Scratch ({scratch_tag})",
                 len(scratch_params),
                 scratch_count,
                 base_lr,
@@ -149,55 +245,59 @@ def build_optimizer_and_scheduler(
             )
         )
 
-    # Group 2: DWT Linear / SSM / PEFT (0.10x LR)
-    if dwt_linear_params:
-        g2_count = sum(p.numel() for p in dwt_linear_params)
+    # Group 2: Pretrained / PEFT Linear + Head (0.20x LR)
+    if peft_linear_params:
+        g2_count = sum(p.numel() for p in peft_linear_params)
+        has_head = (gl_strategy == "peft" and bool(config.get("unfreeze_final_proj", True)))
+        g2_suffix = "Linear+Head" if has_head else "Linear/SSM"
+        g2_mode = peft_method if (dwt_strategy == "peft" or gl_strategy == "peft") else "FT"
         optimizer_grouped_parameters.append(
             {
-                "params": dwt_linear_params,
-                "lr": dwt_lr,
+                "params": peft_linear_params,
+                "lr": peft_linear_lr,
                 "weight_decay": weight_decay,
-                "name": "dwt_linear_peft",
+                "name": "pretrained_peft_linear",
             }
         )
         group_summary.append(
             (
-                f"2. {g2_label}",
-                len(dwt_linear_params),
+                f"2. [{branch_tag}] PEFT {g2_suffix} ({g2_mode})",
+                len(peft_linear_params),
                 g2_count,
-                dwt_lr,
-                f"{encoder_lr_ratio}x",
+                peft_linear_lr,
+                f"{encoder_lr_ratio:.2f}x",
             )
         )
 
-    # Group 3: DWT Conv2d / CoLoRA (0.02x LR)
-    if dwt_conv_params:
-        g3_count = sum(p.numel() for p in dwt_conv_params)
+    # Group 3: Pretrained / PEFT Conv2d / CoLoRA (0.04x LR)
+    if peft_conv_params:
+        g3_count = sum(p.numel() for p in peft_conv_params)
+        g3_mode = "CoLoRA" if (dwt_strategy == "peft" or gl_strategy == "peft") else "FT"
         optimizer_grouped_parameters.append(
             {
-                "params": dwt_conv_params,
-                "lr": conv_lr,
+                "params": peft_conv_params,
+                "lr": peft_conv_lr,
                 "weight_decay": weight_decay,
-                "name": "dwt_conv",
+                "name": "pretrained_peft_conv",
             }
         )
         group_summary.append(
             (
-                f"3. {g3_label}",
-                len(dwt_conv_params),
+                f"3. [{branch_tag}] Conv2d ({g3_mode})",
+                len(peft_conv_params),
                 g3_count,
-                conv_lr,
+                peft_conv_lr,
                 f"{(encoder_lr_ratio * lr_conv_ratio):.2f}x",
             )
         )
 
-    # Group 4: DoRA Magnitude Vector (0.10x LR, WD = 0.0)
-    if dora_magnitude_params:
-        dora_count = sum(p.numel() for p in dora_magnitude_params)
+    # Group 4: DoRA Magnitude Vector (0.20x LR, WD = 0.0)
+    if dora_mag_list:
+        dora_count = sum(p.numel() for p in dora_mag_list)
         optimizer_grouped_parameters.append(
             {
-                "params": dora_magnitude_params,
-                "lr": dwt_lr,
+                "params": dora_mag_list,
+                "lr": peft_linear_lr,
                 "weight_decay": 0.0,
                 "name": "dora_magnitude",
             }
@@ -205,15 +305,14 @@ def build_optimizer_and_scheduler(
         group_summary.append(
             (
                 "4. DoRA Magnitude Vector (WD = 0.0)",
-                len(dora_magnitude_params),
+                len(dora_mag_list),
                 dora_count,
-                dwt_lr,
-                f"{encoder_lr_ratio}x",
+                peft_linear_lr,
+                f"{encoder_lr_ratio:.2f}x",
             )
         )
 
     optimizer = optim.AdamW(optimizer_grouped_parameters, eps=1e-6)
-
     opt_total_params = sum(
         sum(p.numel() for p in g["params"]) for g in optimizer_grouped_parameters
     )
@@ -224,34 +323,21 @@ def build_optimizer_and_scheduler(
         f" {opt_total_params:,} params across"
         f" {len(optimizer_grouped_parameters)} groups"
     )
-
     for idx, (label, tensor_len, param_count, lr_val, lr_ratio) in enumerate(
         group_summary
     ):
         prefix = " └─" if idx == len(group_summary) - 1 else " ├─"
         print(
-            f"{prefix} {label:<36s} : {tensor_len:>3d} tensors |"
+            f"{prefix} {label:<40s} : {tensor_len:>3d} tensors |"
             f" {param_count:>10,} params | LR: {lr_val:.6f} ({lr_ratio})"
         )
 
-    # 5. SCHEDULER (WARMUP + COSINE ANNEALING)
-    warmup_epochs = config["warmup_epochs"]
-    max_epochs = config["max_epochs"]
-
-    scheduler_warmup = LinearLR(
-        optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
-    )
-    scheduler_decay = CosineAnnealingLR(
-        optimizer, T_max=max_epochs - warmup_epochs, eta_min=base_lr * 0.01
-    )
-    scheduler = SequentialLR(
-        optimizer,
-        schedulers=[scheduler_warmup, scheduler_decay],
-        milestones=[warmup_epochs],
+    # 6. SCHEDULER (OPSI A: WARMUP + COSINE ANNEALING IDENTIK FINAL-RUN)
+    scheduler = _build_scheduler_option_a(
+        optimizer, base_lr=base_lr, warmup_epochs=warmup_epochs, max_epochs=max_epochs
     )
 
     return optimizer, scheduler
-
 
 def evaluate_best_checkpoints(
     model,
@@ -696,13 +782,18 @@ def run_training_pipeline(
     # 5. Training Loop Utama
     try:
         arch_name = str(CONFIG.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-        is_fs = bool(CONFIG.get("from_scratch", False)) or arch_name == "gl_mamba_unet"
+        dwt_st = str(CONFIG.get("dwt_finetune_strategy", "peft")).lower()
+        gl_st = str(CONFIG.get("gl_finetune_strategy", "scratch")).lower()
+        preset_nm = str(CONFIG.get("ablation_preset", "custom")).lower()
         if arch_name == "gl_mamba_unet":
             run_title = "GL-Mamba UNet (From Scratch)"
-        elif is_fs:
+        elif bool(CONFIG.get("from_scratch", False)) or (dwt_st == "scratch" and gl_st == "scratch"):
             run_title = "Hybrid DWT GL-Mamba UNet (All From Scratch)"
         else:
-            run_title = "Hybrid DWT GL-Mamba UNet"
+            run_title = (
+                f"Hybrid DWT GL-Mamba UNet "
+                f"[preset={preset_nm} | DWT={dwt_st.upper()} | GL={gl_st.upper()} | FUSE=SCRATCH]"
+            )
         print(
             f"🔥 Memulai Pelatihan Aktif Segmentasi {run_title} (2-Channel)..."
         )
