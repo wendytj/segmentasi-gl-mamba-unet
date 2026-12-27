@@ -428,10 +428,10 @@ def recalculate_all_experiments():
             )
 
             arch = str(hparams_data.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-            from_scratch = bool(hparams_data.get("from_scratch", False)) or arch == "gl_mamba_unet"
+            from_scratch = bool(hparams_data.get("from_scratch", False)) or arch in ("gl_mamba_unet", "standard_unet")
             strategy = (
                 "full"
-                if from_scratch
+                if (from_scratch or arch == "swin_umamba")
                 else str(hparams_data.get("finetune_strategy", "peft")).lower()
             )
             has_pe_branch_wrapper = any(

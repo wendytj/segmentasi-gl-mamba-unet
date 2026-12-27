@@ -67,7 +67,7 @@ def build_optimizer_and_scheduler(
     lr_conv_ratio = float(config["lr_conv_ratio"])
     weight_decay = float(config["weight_decay"])
     arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-    from_scratch = bool(config.get("from_scratch", False)) or arch == "gl_mamba_unet"
+    from_scratch = bool(config.get("from_scratch", False)) or arch in ("gl_mamba_unet", "standard_unet")
     dwt_strategy = (
         "scratch"
         if from_scratch
@@ -103,13 +103,18 @@ def build_optimizer_and_scheduler(
             }
         ]
         optimizer = optim.AdamW(optimizer_grouped_parameters, eps=1e-6)
-        print("⚙️ [From Scratch AdamW Optimizer Setup]")
+        if arch == "swin_umamba" and not from_scratch:
+            print("⚙️ [Swin-UMamba Full Fine-Tuning AdamW Optimizer Setup]")
+            grp_label = "All Parameters (Full FT, Uniform)"
+        else:
+            print("⚙️ [From Scratch AdamW Optimizer Setup]")
+            grp_label = "All Parameters (From Scratch)"
         print(
             " 🎯 Total Parameter Dilatih (Optimized):"
             f" {all_count:,} params across 1 uniform group"
         )
         print(
-            f" └─ 1. All Parameters (From Scratch)    : {len(all_params):>3d} tensors |"
+            f" └─ 1. {grp_label:<33s}: {len(all_params):>3d} tensors |"
             f" {all_count:>10,} params | LR: {base_lr:.6f} (1.00x)"
         )
         scheduler = _build_scheduler_option_a(
@@ -787,6 +792,13 @@ def run_training_pipeline(
         preset_nm = str(CONFIG.get("ablation_preset", "custom")).lower()
         if arch_name == "gl_mamba_unet":
             run_title = "GL-Mamba UNet (From Scratch)"
+        elif arch_name == "standard_unet":
+            run_title = "Standard UNet (PlainConvUNet - From Scratch)"
+        elif arch_name == "swin_umamba":
+            if bool(CONFIG.get("from_scratch", False)):
+                run_title = "Swin-UMamba (non-dagger - From Scratch)"
+            else:
+                run_title = "Swin-UMamba (non-dagger - ImageNet-1K Pretrained | Full FT)"
         elif bool(CONFIG.get("from_scratch", False)) or (dwt_st == "scratch" and gl_st == "scratch"):
             run_title = "Hybrid DWT GL-Mamba UNet (All From Scratch)"
         else:

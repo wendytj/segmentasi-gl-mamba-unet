@@ -20,17 +20,48 @@ def configure_hybrid_fine_tuning(model, config):
     arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
 
     # --------------------------------------------------------------------------
-    # Jalur khusus GL-Mamba UNet murni (tanpa dwt_encoder)
+    # Jalur khusus arsitektur tunggal / From Scratch (tanpa dwt_encoder)
     # --------------------------------------------------------------------------
-    if arch == "gl_mamba_unet" or not hasattr(model, "dwt_encoder"):
+    if arch in ("gl_mamba_unet", "standard_unet", "swin_umamba") or not hasattr(model, "dwt_encoder"):
         for param in model.parameters():
             param.requires_grad = True
         total_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
         total_params = sum(p.numel() for p in model.parameters())
-        print("\n[Training Mode] GL-Mamba UNet (FROM SCRATCH - Seluruh Parameter Aktif)")
+        if arch == "standard_unet":
+            label = "Standard UNet (PlainConvUNet)"
+            mode_str = "FROM SCRATCH - Seluruh Parameter Aktif"
+            tag_short = "FS"
+        elif arch == "swin_umamba":
+            is_fs = bool(config.get("from_scratch", False))
+            label = "Swin-UMamba (non-dagger)"
+            mode_str = (
+                "FROM SCRATCH - Seluruh Parameter Aktif"
+                if is_fs
+                else "IMAGENET-1K PRETRAINED - Full Fine-Tuning (Uniform Global LR)"
+            )
+            tag_short = "FS" if is_fs else "PRETRAINED FT"
+        else:
+            label = "GL-Mamba UNet"
+            mode_str = "FROM SCRATCH - Seluruh Parameter Aktif"
+            tag_short = "FS"
+        print(f"\n[Training Mode] {label} ({mode_str})")
         print(" 📊 [Parameter Breakdown Summary]")
+        if arch == "swin_umamba" and hasattr(model, "vssm_encoder"):
+            enc_tr, enc_tot = _count_module_params([model.vssm_encoder])
+            other_tr = total_trainable - enc_tr
+            other_tot = total_params - enc_tot
+            enc_pct = (enc_tr / enc_tot * 100.0) if enc_tot > 0 else 0.0
+            other_pct = (other_tr / other_tot * 100.0) if other_tot > 0 else 0.0
+            print(
+                f"  ├─ VMamba Encoder (VSSMEnc) : {enc_tr:>10,} / {enc_tot:>10,}"
+                f" params trainable ({enc_pct:6.2f}%)"
+            )
+            print(
+                f"  ├─ Stem/Skip/CNN Decoder    : {other_tr:>10,} / {other_tot:>10,}"
+                f" params trainable ({other_pct:6.2f}%)"
+            )
         print(
-            f"  └─ TOTAL MODEL (GL-Mamba UNet FS): {total_trainable:>10,} /"
+            f"  └─ TOTAL MODEL ({label} {tag_short}): {total_trainable:>10,} /"
             f" {total_params:>10,} params trainable (100.00%)\n"
         )
         return model, []

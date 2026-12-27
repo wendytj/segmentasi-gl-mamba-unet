@@ -19,6 +19,7 @@ from architectures.patcher import apply_mamba_patch
 apply_mamba_patch()
 
 # Import Arsitektur & Loaders
+from architectures.ablation.StandardUNet import StandardUNet
 from architectures.GLMambaUNet import GLMambaUNet
 from architectures.HybridDWTGLMambaUNet import HybridDWTGLMambaUNet
 from loaders.LessionSegLoader import get_stroke_segmentation_dataloaders
@@ -116,6 +117,42 @@ def main():
             expand=CONFIG["mamba_expand"],
         ).to(device)
         print("🔓 [From Scratch] Menggunakan GL-Mamba UNet murni (tanpa DWT Encoder).")
+    elif CONFIG["arch"] == "standard_unet":
+        model = StandardUNet(
+            in_channels=CONFIG["in_channels"],
+            num_classes=CONFIG["num_classes"],
+        ).to(device)
+        print("🔓 [From Scratch] Menggunakan Standard UNet (PlainConvUNet).")
+    elif CONFIG["arch"] == "swin_umamba":
+        from architectures.ablation.SwinUMamba import (
+            SwinUMamba,
+            load_pretrained_ckpt,
+        )
+
+        model = SwinUMamba(
+            in_chans=CONFIG["in_channels"],
+            out_chans=CONFIG["num_classes"],
+            feat_size=[48, 96, 192, 384, 768],
+            hidden_size=768,
+            drop_path_rate=0.2,
+            deep_supervision=False,
+        ).to(device)
+        if bool(CONFIG.get("from_scratch", False)):
+            print(
+                "🔓 [From Scratch] Menggunakan Swin-UMamba (non-dagger, tanpa bobot VMamba)."
+            )
+        else:
+            vmamba_ckpt = CONFIG.get("vmamba_pretrained_path")
+            if not vmamba_ckpt or not os.path.exists(vmamba_ckpt):
+                raise FileNotFoundError(
+                    f"❌ Bobot pretrained VMamba-Tiny tidak ditemukan: {vmamba_ckpt}\n"
+                    "   Jalankan: python download_vmamba_weights.py --output weights/external/vmamba_tiny_e292.pth"
+                )
+            model = load_pretrained_ckpt(model, ckpt_path=vmamba_ckpt)
+            model = model.to(device)
+            print(
+                f"🔓 [ImageNet-1K Pretrained] Menggunakan Swin-UMamba (non-dagger) + {vmamba_ckpt}."
+            )
     else:
         model = HybridDWTGLMambaUNet(
             in_channels=CONFIG["in_channels"],

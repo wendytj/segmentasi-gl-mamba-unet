@@ -18,12 +18,17 @@ def sanitize_peft_hparams(config: dict) -> dict:
         clean_cfg.get("dwt_finetune_strategy", clean_cfg.get("finetune_strategy", "peft"))
     ).lower()
     gl_strat = str(clean_cfg.get("gl_finetune_strategy", "scratch")).lower()
+    is_swin_umamba = arch == "swin_umamba"
     from_scratch = (
         bool(clean_cfg.get("from_scratch", False))
-        or arch == "gl_mamba_unet"
-        or (dwt_strat == "scratch" and gl_strat == "scratch")
+        or arch in ("gl_mamba_unet", "standard_unet")
+        or (not is_swin_umamba and dwt_strat == "scratch" and gl_strat == "scratch")
     )
-    has_peft_branch = (not from_scratch) and (dwt_strat == "peft" or gl_strat == "peft")
+    has_peft_branch = (
+        (not from_scratch)
+        and (not is_swin_umamba)
+        and (dwt_strat == "peft" or gl_strat == "peft")
+    )
     method = str(clean_cfg.get("peft_method", "none")).lower() if has_peft_branch else "none"
 
     if from_scratch:
@@ -33,12 +38,17 @@ def sanitize_peft_hparams(config: dict) -> dict:
         clean_cfg["pretrained_path"] = None
         clean_cfg["dwt_pretrained_path"] = None
         clean_cfg["gl_pretrained_path"] = None
+        if is_swin_umamba:
+            clean_cfg["vmamba_pretrained_path"] = None
         clean_cfg["encoder_lr_ratio"] = 1.0
         clean_cfg.pop("lr_conv_ratio", None)
         clean_cfg.pop("unfreeze_final_proj", None)
 
-    if arch == "gl_mamba_unet":
-        for key in [
+    if not is_swin_umamba:
+        clean_cfg.pop("vmamba_pretrained_path", None)
+
+    if arch in ("gl_mamba_unet", "standard_unet", "swin_umamba"):
+        keys_to_pop = [
             "pretrained_path",
             "dwt_pretrained_path",
             "gl_pretrained_path",
@@ -52,7 +62,15 @@ def sanitize_peft_hparams(config: dict) -> dict:
             "encoder_lr_ratio",
             "lr_conv_ratio",
             "unfreeze_final_proj",
-        ]:
+        ]
+        if arch in ("standard_unet", "swin_umamba"):
+            keys_to_pop += [
+                "gl_finetune_strategy",
+                "mamba_d_state",
+                "mamba_d_conv",
+                "mamba_expand",
+            ]
+        for key in keys_to_pop:
             clean_cfg.pop(key, None)
     else:
         if dwt_strat == "scratch":
@@ -66,7 +84,7 @@ def sanitize_peft_hparams(config: dict) -> dict:
             clean_cfg.pop("gl_target_modules", None)
 
     if not has_peft_branch or method in ["full", "none"]:
-        clean_cfg["peft_method"] = "none" if from_scratch else "full"
+        clean_cfg["peft_method"] = "none" if (from_scratch or is_swin_umamba) else "full"
         for key in [
             "lora_r",
             "lora_alpha",

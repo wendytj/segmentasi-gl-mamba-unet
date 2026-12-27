@@ -4,6 +4,22 @@ import argparse
 # PRESET MENU ABLASI ARSITEKTUR & FINE-TUNING
 # ==============================================================================
 ABLATION_PRESETS = {
+    "unet_fs": {
+        "arch": "standard_unet",
+        "from_scratch": True,
+        "dwt_finetune_strategy": "none",
+        "gl_finetune_strategy": "none",
+        "finetune_strategy": "full",
+        "peft_method": "none",
+    },
+    "swin_umamba": {
+        "arch": "swin_umamba",
+        "from_scratch": False,
+        "dwt_finetune_strategy": "none",
+        "gl_finetune_strategy": "none",
+        "finetune_strategy": "full",
+        "peft_method": "none",
+    },
     "gl_fs": {
         "arch": "gl_mamba_unet",
         "from_scratch": True,
@@ -57,6 +73,7 @@ CONFIG = {
     "npz_path": "data/dataset_seg_2ch_224x224_nocrop_ratio_0_5.npz",
     "dwt_pretrained_path": "weights/dwt_best.pth",
     "gl_pretrained_path": "weights/gl_best.pth",
+    "vmamba_pretrained_path": "weights/external/vmamba_tiny_e292.pth",
     "pretrained_path": "weights/dwt_best.pth",  # Alias backward-compatible untuk DWT
     "batch_size": 16,
     "eval_batch_size": 16,
@@ -68,6 +85,8 @@ CONFIG = {
     # 2. Menu Ablasi & Fine-Tuning Stage 2 (Per-Cabang)
     # --------------------------------------------------------------------------
     # Pilihan ablation_preset:
+    #   - "unet_fs"        : Standard UNet / PlainConvUNet (From Scratch)
+    #   - "swin_umamba"    : Swin-UMamba non-dagger (ImageNet-1K VMamba-Tiny, Full FT, global hparams)
     #   - "gl_fs"          : GL-Mamba UNet murni (From Scratch)
     #   - "hybrid_all_fs"  : Hybrid DWT-GL-Mamba UNet (All From Scratch)
     #   - "dwt_peft_gl_fs" : DWT (PEFT) + GL (Scratch) + Fusi (Scratch)
@@ -75,7 +94,7 @@ CONFIG = {
     #   - "full_peft"      : DWT (PEFT) + GL (PEFT) + Fusi (Scratch)
     #   - "custom"         : Setelan manual arch / dwt_finetune_strategy / gl_finetune_strategy
     "ablation_preset": "full_peft",
-    "arch": "hybrid_dwt_glmamba_unet",  # 'hybrid_dwt_glmamba_unet' atau 'gl_mamba_unet'
+    "arch": "hybrid_dwt_glmamba_unet",  # 'hybrid_dwt_glmamba_unet', 'gl_mamba_unet', 'standard_unet', atau 'swin_umamba'
     "from_scratch": False,  # True -> semua cabang acak & 1 uniform base_lr group
     "dwt_finetune_strategy": "peft",  # 'scratch', 'peft', 'full', 'selective', 'frozen', 'none'
     "gl_finetune_strategy": "peft",  # 'scratch', 'peft', 'full', 'frozen'
@@ -213,10 +232,31 @@ def resolve_ablation_config(config: dict, cli_args=None) -> dict:
     arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
     config["arch"] = arch
 
-    if arch == "gl_mamba_unet":
+    if arch == "swin_umamba":
+        config["dwt_finetune_strategy"] = "none"
+        config["gl_finetune_strategy"] = "none"
+        config["finetune_strategy"] = "full"
+        config["peft_method"] = "none"
+        config["dwt_pretrained_path"] = None
+        config["gl_pretrained_path"] = None
+        config["pretrained_path"] = None
+        config["encoder_lr_ratio"] = 1.0
+        config["lr_conv_ratio"] = 1.0
+        if bool(config.get("from_scratch", False)):
+            config["from_scratch"] = True
+            config["vmamba_pretrained_path"] = None
+        else:
+            config["from_scratch"] = False
+            config["vmamba_pretrained_path"] = (
+                config.get("vmamba_pretrained_path")
+                or "weights/external/vmamba_tiny_e292.pth"
+            )
+        return config
+
+    if arch in ("gl_mamba_unet", "standard_unet"):
         config["from_scratch"] = True
         config["dwt_finetune_strategy"] = "none"
-        config["gl_finetune_strategy"] = "scratch"
+        config["gl_finetune_strategy"] = "scratch" if arch == "gl_mamba_unet" else "none"
         config["finetune_strategy"] = "full"
         config["peft_method"] = "none"
         config["dwt_pretrained_path"] = None
@@ -313,6 +353,12 @@ def parse_args():
         help="Path checkpoint pretrained GL-Mamba UNet (default: weights/gl_best.pth)",
     )
     parser.add_argument(
+        "--vmamba_pretrained_path",
+        type=str,
+        default=None,
+        help="Path checkpoint pretrained VMamba-Tiny untuk Swin-UMamba (default: weights/external/vmamba_tiny_e292.pth)",
+    )
+    parser.add_argument(
         "--in_channels",
         type=int,
         default=None,
@@ -339,16 +385,16 @@ def parse_args():
         default=None,
         choices=list(ABLATION_PRESETS.keys()) + ["custom"],
         help=(
-            "Menu cepat ablasi: gl_fs | hybrid_all_fs | dwt_peft_gl_fs | "
-            "dwt_fs_gl_peft | full_peft | custom"
+            "Menu cepat ablasi: unet_fs | swin_umamba | gl_fs | hybrid_all_fs | "
+            "dwt_peft_gl_fs | dwt_fs_gl_peft | full_peft | custom"
         ),
     )
     parser.add_argument(
         "--arch",
         type=str,
         default=None,
-        choices=["hybrid_dwt_glmamba_unet", "gl_mamba_unet"],
-        help="Pilihan arsitektur segmentasi: hybrid_dwt_glmamba_unet atau gl_mamba_unet",
+        choices=["hybrid_dwt_glmamba_unet", "gl_mamba_unet", "standard_unet", "swin_umamba"],
+        help="Pilihan arsitektur segmentasi: hybrid_dwt_glmamba_unet, gl_mamba_unet, standard_unet, atau swin_umamba",
     )
     parser.add_argument(
         "--from_scratch",
