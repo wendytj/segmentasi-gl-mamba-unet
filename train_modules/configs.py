@@ -20,6 +20,14 @@ ABLATION_PRESETS = {
         "finetune_strategy": "full",
         "peft_method": "none",
     },
+    "swin_unetr_fs": {
+        "arch": "swin_unetr",
+        "from_scratch": True,
+        "dwt_finetune_strategy": "none",
+        "gl_finetune_strategy": "none",
+        "finetune_strategy": "full",
+        "peft_method": "none",
+    },
     "gl_fs": {
         "arch": "gl_mamba_unet",
         "from_scratch": True,
@@ -87,6 +95,7 @@ CONFIG = {
     # Pilihan ablation_preset:
     #   - "unet_fs"        : Standard UNet / PlainConvUNet (From Scratch)
     #   - "swin_umamba"    : Swin-UMamba non-dagger (ImageNet-1K VMamba-Tiny, Full FT, global hparams)
+    #   - "swin_unetr_fs"  : SwinUNETR MONAI 2D (From Scratch, global hparams)
     #   - "gl_fs"          : GL-Mamba UNet murni (From Scratch)
     #   - "hybrid_all_fs"  : Hybrid DWT-GL-Mamba UNet (All From Scratch)
     #   - "dwt_peft_gl_fs" : DWT (PEFT) + GL (Scratch) + Fusi (Scratch)
@@ -94,7 +103,7 @@ CONFIG = {
     #   - "full_peft"      : DWT (PEFT) + GL (PEFT) + Fusi (Scratch)
     #   - "custom"         : Setelan manual arch / dwt_finetune_strategy / gl_finetune_strategy
     "ablation_preset": "full_peft",
-    "arch": "hybrid_dwt_glmamba_unet",  # 'hybrid_dwt_glmamba_unet', 'gl_mamba_unet', 'standard_unet', atau 'swin_umamba'
+    "arch": "hybrid_dwt_glmamba_unet",  # 'hybrid_dwt_glmamba_unet', 'gl_mamba_unet', 'standard_unet', 'swin_umamba', atau 'swin_unetr'
     "from_scratch": False,  # True -> semua cabang acak & 1 uniform base_lr group
     "dwt_finetune_strategy": "peft",  # 'scratch', 'peft', 'full', 'selective', 'frozen', 'none'
     "gl_finetune_strategy": "peft",  # 'scratch', 'peft', 'full', 'frozen'
@@ -253,7 +262,7 @@ def resolve_ablation_config(config: dict, cli_args=None) -> dict:
             )
         return config
 
-    if arch in ("gl_mamba_unet", "standard_unet"):
+    if arch in ("gl_mamba_unet", "standard_unet", "swin_unetr"):
         config["from_scratch"] = True
         config["dwt_finetune_strategy"] = "none"
         config["gl_finetune_strategy"] = "scratch" if arch == "gl_mamba_unet" else "none"
@@ -385,7 +394,7 @@ def parse_args():
         default=None,
         choices=list(ABLATION_PRESETS.keys()) + ["custom"],
         help=(
-            "Menu cepat ablasi: unet_fs | swin_umamba | gl_fs | hybrid_all_fs | "
+            "Menu cepat ablasi: unet_fs | swin_umamba | swin_unetr_fs | gl_fs | hybrid_all_fs | "
             "dwt_peft_gl_fs | dwt_fs_gl_peft | full_peft | custom"
         ),
     )
@@ -393,8 +402,8 @@ def parse_args():
         "--arch",
         type=str,
         default=None,
-        choices=["hybrid_dwt_glmamba_unet", "gl_mamba_unet", "standard_unet", "swin_umamba"],
-        help="Pilihan arsitektur segmentasi: hybrid_dwt_glmamba_unet, gl_mamba_unet, standard_unet, atau swin_umamba",
+        choices=["hybrid_dwt_glmamba_unet", "gl_mamba_unet", "standard_unet", "swin_umamba", "swin_unetr"],
+        help="Pilihan arsitektur segmentasi: hybrid_dwt_glmamba_unet, gl_mamba_unet, standard_unet, swin_umamba, atau swin_unetr",
     )
     parser.add_argument(
         "--from_scratch",

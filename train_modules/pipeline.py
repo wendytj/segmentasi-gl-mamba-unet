@@ -67,7 +67,7 @@ def build_optimizer_and_scheduler(
     lr_conv_ratio = float(config["lr_conv_ratio"])
     weight_decay = float(config["weight_decay"])
     arch = str(config.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-    from_scratch = bool(config.get("from_scratch", False)) or arch in ("gl_mamba_unet", "standard_unet")
+    from_scratch = bool(config.get("from_scratch", False)) or arch in ("gl_mamba_unet", "standard_unet", "swin_unetr")
     dwt_strategy = (
         "scratch"
         if from_scratch
@@ -799,6 +799,8 @@ def run_training_pipeline(
                 run_title = "Swin-UMamba (non-dagger - From Scratch)"
             else:
                 run_title = "Swin-UMamba (non-dagger - ImageNet-1K Pretrained | Full FT)"
+        elif arch_name == "swin_unetr":
+            run_title = "SwinUNETR (MONAI - From Scratch)"
         elif bool(CONFIG.get("from_scratch", False)) or (dwt_st == "scratch" and gl_st == "scratch"):
             run_title = "Hybrid DWT GL-Mamba UNet (All From Scratch)"
         else:

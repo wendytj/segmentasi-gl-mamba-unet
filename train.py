@@ -153,6 +153,14 @@ def main():
             print(
                 f"🔓 [ImageNet-1K Pretrained] Menggunakan Swin-UMamba (non-dagger) + {vmamba_ckpt}."
             )
+    elif CONFIG["arch"] == "swin_unetr":
+        from architectures.ablation.SwinUNETR import SwinUNETR
+
+        model = SwinUNETR(
+            in_channels=CONFIG["in_channels"],
+            num_classes=CONFIG["num_classes"],
+        ).to(device)
+        print("🔓 [From Scratch] Menggunakan SwinUNETR (MONAI 2D).")
     else:
         model = HybridDWTGLMambaUNet(
             in_channels=CONFIG["in_channels"],

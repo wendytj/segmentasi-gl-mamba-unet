@@ -428,7 +428,7 @@ def recalculate_all_experiments():
             )
 
             arch = str(hparams_data.get("arch", "hybrid_dwt_glmamba_unet")).lower()
-            from_scratch = bool(hparams_data.get("from_scratch", False)) or arch in ("gl_mamba_unet", "standard_unet")
+            from_scratch = bool(hparams_data.get("from_scratch", False)) or arch in ("gl_mamba_unet", "standard_unet", "swin_unetr")
             strategy = (
                 "full"
                 if (from_scratch or arch == "swin_umamba")

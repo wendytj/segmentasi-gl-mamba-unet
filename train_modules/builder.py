@@ -22,7 +22,7 @@ def configure_hybrid_fine_tuning(model, config):
     # --------------------------------------------------------------------------
     # Jalur khusus arsitektur tunggal / From Scratch (tanpa dwt_encoder)
     # --------------------------------------------------------------------------
-    if arch in ("gl_mamba_unet", "standard_unet", "swin_umamba") or not hasattr(model, "dwt_encoder"):
+    if arch in ("gl_mamba_unet", "standard_unet", "swin_umamba", "swin_unetr") or not hasattr(model, "dwt_encoder"):
         for param in model.parameters():
             param.requires_grad = True
         total_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -40,6 +40,10 @@ def configure_hybrid_fine_tuning(model, config):
                 else "IMAGENET-1K PRETRAINED - Full Fine-Tuning (Uniform Global LR)"
             )
             tag_short = "FS" if is_fs else "PRETRAINED FT"
+        elif arch == "swin_unetr":
+            label = "SwinUNETR (MONAI)"
+            mode_str = "FROM SCRATCH - Seluruh Parameter Aktif"
+            tag_short = "FS"
         else:
             label = "GL-Mamba UNet"
             mode_str = "FROM SCRATCH - Seluruh Parameter Aktif"
@@ -58,6 +62,20 @@ def configure_hybrid_fine_tuning(model, config):
             )
             print(
                 f"  ├─ Stem/Skip/CNN Decoder    : {other_tr:>10,} / {other_tot:>10,}"
+                f" params trainable ({other_pct:6.2f}%)"
+            )
+        elif arch == "swin_unetr" and hasattr(model, "model") and hasattr(model.model, "swinViT"):
+            enc_tr, enc_tot = _count_module_params([model.model.swinViT])
+            other_tr = total_trainable - enc_tr
+            other_tot = total_params - enc_tot
+            enc_pct = (enc_tr / enc_tot * 100.0) if enc_tot > 0 else 0.0
+            other_pct = (other_tr / other_tot * 100.0) if other_tot > 0 else 0.0
+            print(
+                f"  ├─ Swin Transformer (ViT)   : {enc_tr:>10,} / {enc_tot:>10,}"
+                f" params trainable ({enc_pct:6.2f}%)"
+            )
+            print(
+                f"  ├─ CNN Enc/Skip/Decoder     : {other_tr:>10,} / {other_tot:>10,}"
                 f" params trainable ({other_pct:6.2f}%)"
             )
         print(

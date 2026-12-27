@@ -21,7 +21,7 @@ def sanitize_peft_hparams(config: dict) -> dict:
     is_swin_umamba = arch == "swin_umamba"
     from_scratch = (
         bool(clean_cfg.get("from_scratch", False))
-        or arch in ("gl_mamba_unet", "standard_unet")
+        or arch in ("gl_mamba_unet", "standard_unet", "swin_unetr")
         or (not is_swin_umamba and dwt_strat == "scratch" and gl_strat == "scratch")
     )
     has_peft_branch = (
@@ -47,7 +47,7 @@ def sanitize_peft_hparams(config: dict) -> dict:
     if not is_swin_umamba:
         clean_cfg.pop("vmamba_pretrained_path", None)
 
-    if arch in ("gl_mamba_unet", "standard_unet", "swin_umamba"):
+    if arch in ("gl_mamba_unet", "standard_unet", "swin_umamba", "swin_unetr"):
         keys_to_pop = [
             "pretrained_path",
             "dwt_pretrained_path",
@@ -63,7 +63,7 @@ def sanitize_peft_hparams(config: dict) -> dict:
             "lr_conv_ratio",
             "unfreeze_final_proj",
         ]
-        if arch in ("standard_unet", "swin_umamba"):
+        if arch in ("standard_unet", "swin_umamba", "swin_unetr"):
             keys_to_pop += [
                 "gl_finetune_strategy",
                 "mamba_d_state",
