@@ -132,8 +132,8 @@ def export_model_to_onnx():
   detected_r_eps = None
 
   for k, v in clean_state_dict.items():
-    if "D_blocks" in k and detected_r_b is None:
-      detected_r_b = v.shape[0]  # Menghasilkan 128
+    if "D_blocks" in k:
+      detected_r_b = max(detected_r_b or 0, v.shape[0])  # Menghasilkan max r_b (mis. 128)
     if (
         any(sub in k for sub in ["E_A", "E_B", "eps_A", "eps_B"])
         and detected_r_eps is None
@@ -156,11 +156,21 @@ def export_model_to_onnx():
   peft_dropout = hparams.get("lora_dropout", hparams.get("dropout", 0.0))
   target_modules = hparams.get("target_modules", None)
   use_colora = hparams.get("use_colora_for_conv", True)
+  _default_adaptive_raw = hparams.get("adaptive_prodial")
+  _default_adaptive = (
+      False if _default_adaptive_raw is None else bool(_default_adaptive_raw)
+  )
+  _adaptive_dwt_raw = hparams.get("adaptive_prodial_dwt")
+  adaptive_prodial_dwt = (
+      _default_adaptive
+      if _adaptive_dwt_raw is None
+      else bool(_adaptive_dwt_raw)
+  )
 
   print("\n🔍 Parameter PEFT Terdeteksi:")
   print(
       f"   ├─ Method : {peft_method.upper()} (CoLoRA Conv2d ="
-      f" {use_colora})"
+      f" {use_colora}, adaptive_dwt = {adaptive_prodial_dwt})"
   )
   print(f"   ├─ r_b    : {peft_r_b} (Auto-detected dari D_blocks)")
   print(f"   └─ r_eps  : {peft_r} (Auto-detected)")
@@ -184,6 +194,7 @@ def export_model_to_onnx():
         r_b=peft_r_b,
         target_modules=target_modules, # type: ignore
         use_colora_for_conv=use_colora,
+        adaptive_prodial=adaptive_prodial_dwt,
     )
 
   # G. Pemuatan Bobot State Dict

@@ -103,7 +103,17 @@ def configure_hybrid_fine_tuning(model, config):
         else str(config.get("peft_method", "prodial")).lower()
     )
     use_colora = bool(config.get("use_colora_for_conv", True))
-    adaptive_prodial = bool(config.get("adaptive_prodial", True))
+    default_adaptive = bool(config.get("adaptive_prodial", True))
+    adaptive_prodial_dwt = (
+        default_adaptive
+        if config.get("adaptive_prodial_dwt") is None
+        else bool(config["adaptive_prodial_dwt"])
+    )
+    adaptive_prodial_gl = (
+        default_adaptive
+        if config.get("adaptive_prodial_gl") is None
+        else bool(config["adaptive_prodial_gl"])
+    )
     unfreeze_final_proj = bool(config.get("unfreeze_final_proj", True))
     active_r = (
         config["prodial_r_eps"] if peft_method == "prodial" else config["lora_r"]
@@ -149,10 +159,10 @@ def configure_hybrid_fine_tuning(model, config):
             use_colora_for_conv=use_colora,
             conv_target_modules=DWT_CONV_TARGET_MODULES,
             name_prefix="dwt_encoder",
-            adaptive_prodial=adaptive_prodial,
+            adaptive_prodial=adaptive_prodial_dwt,
         )
         print(
-            f"  ├─ [DWT Encoder] Dual-Track PEFT aktif: {peft_method.upper()} (Linear)"
+            f"  ├─ [DWT Encoder] Dual-Track PEFT aktif: {peft_method.upper()} (Linear, adaptive={adaptive_prodial_dwt})"
             f" + {'CoLoRA (Conv2d)' if use_colora else 'Frozen Conv2d'}."
         )
     else:
@@ -193,11 +203,11 @@ def configure_hybrid_fine_tuning(model, config):
             conv_target_modules=GL_CONV_TARGET_MODULES,
             use_colora_for_conv=use_colora,
             unfreeze_final_proj=unfreeze_final_proj,
-            adaptive_prodial=adaptive_prodial,
+            adaptive_prodial=adaptive_prodial_gl,
         )
         head_note = "final_proj=UNFROZEN" if unfreeze_final_proj else "final_proj=FROZEN/PEFT"
         print(
-            f"  ├─ [GL-Mamba UNet] Dual-Track PEFT aktif: {peft_method.upper()} (Linear)"
+            f"  ├─ [GL-Mamba UNet] Dual-Track PEFT aktif: {peft_method.upper()} (Linear, adaptive={adaptive_prodial_gl})"
             f" + {'CoLoRA (Conv2d)' if use_colora else 'Frozen Conv2d'} ({head_note})."
         )
     else:

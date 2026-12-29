@@ -129,7 +129,9 @@ CONFIG = {
     # --------------------------------------------------------------------------
     "peft_method": "prodial",  # 'lora', 'dora', 'prodial', 'colora', 'full', atau 'none'
     "use_colora_for_conv": True,  # Dual-Track PEFT: aktifkan CoLoRA pada Conv2d cabang PEFT
-    "adaptive_prodial": True,  # Auto-adapt r_b & r_eps untuk dimensi multi-skala GL (32/64/128/256)
+    "adaptive_prodial": True,  # Fallback global/legacy jika flag per-cabang tidak disetel
+    "adaptive_prodial_dwt": False,  # DWT seragam (128/256) -> statis r_b=128, r_eps=32
+    "adaptive_prodial_gl": True,  # GL hierarkis (32/64/128/256) -> adaptif wajib
     "target_modules": ["in_proj", "out_proj"],
     "gl_target_modules": ["in_proj", "out_proj"],
     "lora_r": 32,
@@ -186,6 +188,13 @@ def resolve_ablation_config(config: dict, cli_args=None) -> dict:
     for key, value in cli_dict.items():
         if value is not None and key not in preset_controlled_keys:
             config[key] = value
+
+    # Sinkronisasi fallback --adaptive_prodial ke flag per-cabang bila tidak di-override eksplisit
+    if cli_dict.get("adaptive_prodial") is not None:
+        if cli_dict.get("adaptive_prodial_dwt") is None:
+            config["adaptive_prodial_dwt"] = cli_dict["adaptive_prodial"]
+        if cli_dict.get("adaptive_prodial_gl") is None:
+            config["adaptive_prodial_gl"] = cli_dict["adaptive_prodial"]
 
     # Sinkronisasi alias pretrained_path -> dwt_pretrained_path bila CLI mengisi pretrained_path
     if cli_dict.get("pretrained_path") is not None and cli_dict.get("dwt_pretrained_path") is None:
@@ -498,7 +507,19 @@ def parse_args():
         "--adaptive_prodial",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Sesuaikan r_b dan r_eps ProDiaL otomatis untuk dimensi multi-skala GL",
+        help="Fallback global adaptive ProDiaL (di-override oleh flag per-cabang jika diisi)",
+    )
+    parser.add_argument(
+        "--adaptive_prodial_dwt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Mode adaptif ProDiaL khusus cabang DWT-Mamba (default config: False)",
+    )
+    parser.add_argument(
+        "--adaptive_prodial_gl",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Mode adaptif ProDiaL khusus cabang GL-Mamba UNet (default config: True)",
     )
     parser.add_argument("--lora_r", type=int, default=None)
     parser.add_argument("--lora_alpha", type=int, default=None)

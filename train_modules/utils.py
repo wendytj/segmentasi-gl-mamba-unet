@@ -82,6 +82,10 @@ def sanitize_peft_hparams(config: dict) -> dict:
             clean_cfg.pop("unfreeze_final_proj", None)
         elif gl_strat != "peft":
             clean_cfg.pop("gl_target_modules", None)
+        if dwt_strat != "peft":
+            clean_cfg.pop("adaptive_prodial_dwt", None)
+        if gl_strat != "peft":
+            clean_cfg.pop("adaptive_prodial_gl", None)
 
     if not has_peft_branch or method in ["full", "none"]:
         clean_cfg["peft_method"] = "none" if (from_scratch or is_swin_umamba) else "full"
@@ -95,6 +99,8 @@ def sanitize_peft_hparams(config: dict) -> dict:
             "gl_target_modules",
             "use_colora_for_conv",
             "adaptive_prodial",
+            "adaptive_prodial_dwt",
+            "adaptive_prodial_gl",
         ]:
             clean_cfg.pop(key, None)
         if from_scratch:
@@ -103,10 +109,14 @@ def sanitize_peft_hparams(config: dict) -> dict:
         clean_cfg.pop("prodial_r_eps", None)
         clean_cfg.pop("prodial_r_b", None)
         clean_cfg.pop("adaptive_prodial", None)
+        clean_cfg.pop("adaptive_prodial_dwt", None)
+        clean_cfg.pop("adaptive_prodial_gl", None)
     elif method == "prodial":
         clean_cfg.pop("lora_r", None)
         clean_cfg.pop("lora_alpha", None)
         clean_cfg.pop("lora_dropout", None)
+        if "adaptive_prodial_dwt" in clean_cfg or "adaptive_prodial_gl" in clean_cfg:
+            clean_cfg.pop("adaptive_prodial", None)
 
     return clean_cfg
 
