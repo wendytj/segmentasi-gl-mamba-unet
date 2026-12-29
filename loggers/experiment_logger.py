@@ -390,10 +390,6 @@ class ExperimentLogger:
 
             # HD95 Kalkulasi dengan Pixel Spacing Terkalibrasi (mm/px)
             if compute_hd95:
-                print(
-                    f"   📏 Menghitung HD95 untuk Kanal {c} ({class_names_2ch[c]})"
-                    f" pada {total_slices} slice..."
-                )
                 hd95_slice_list = []
 
                 for i in range(total_slices):
@@ -420,7 +416,6 @@ class ExperimentLogger:
                 hd95_per_class.append(
                     round(hd95_val, 4) if hd95_val is not None else None
                 )
-                print(f"   ✓ HD95 {class_names_2ch[c]} Selesai: {hd95_per_class[-1]}")
             else:
                 hd95_per_class_raw.append(None)
                 hd95_per_class.append(None)
